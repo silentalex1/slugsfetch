@@ -1344,6 +1344,20 @@ function App() {
 
     setCheckoutBusy(true);
     const claimed = await claimAccount(name, accountPass);
+    if (!claimed.ok && /full engine|needs_engine|engine is offline|cannot reach/i.test(claimed.error || "")) {
+      const direct = await startDonation({
+        amount: checkoutAmount,
+        currency: payments?.currency,
+        recurring: checkoutRecurring,
+      });
+      if (direct.ok && direct.url) {
+        window.location.href = direct.url;
+        return;
+      }
+      setCheckoutBusy(false);
+      setCheckoutError(direct.error || "could not open checkout");
+      return;
+    }
     if (!claimed.ok || !claimed.token || !claimed.account) {
       setCheckoutBusy(false);
       setCheckoutError(claimed.error || "could not create that account");
