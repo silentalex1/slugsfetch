@@ -25,6 +25,9 @@ import {
   COOKIE_FILE,
   hasCookieFile,
   clearCookieFile,
+  probeMedia,
+  fetchMediaInfo,
+  fetchSubtitles,
 } from "./ytdlp.js";
 import {
   createDonationSession,
@@ -196,6 +199,8 @@ function publicJob(job) {
     filename: job.filename,
     error: job.error,
     size: job.size,
+    height: job.height ?? null,
+    fps: job.fps ?? null,
     url: job.url,
     mode: job.mode,
     quality: job.quality,
@@ -380,6 +385,7 @@ async function processJob(job) {
     const size = statSync(result.filepath).size;
     if (size < 256) throw new Error("downloaded file is empty or too small");
     if (job.type === "remux") safeUnlink(job.inputPath);
+    const media = job.type === "slowreverb" ? { height: null, fps: null } : await probeMedia(result.filepath);
 
     patchJob(job.id, {
       status: "done",
@@ -387,6 +393,8 @@ async function processJob(job) {
       statusText: "done",
       filepath: result.filepath,
       filename: result.filename || basename(result.filepath),
+      height: media.height,
+      fps: media.fps,
       size,
       total: size,
       loaded: size,
@@ -882,6 +890,46 @@ async function handle(req, res) {
       return json(res, 201, { ok: true, ...publicJob(job) }, reqId);
     }
 
+    if (req.method === "GET" && path === "/api/info") {
+      const target = String(url.searchParams.get("url") || "").trim();
+      if (!/^https?:\/\/\S{4,2048}$/i.test(target)) return json(res, 400, { ok: false, error: "invalid url" }, reqId);
+      if (rateLimited(`info:${clientIp(req)}`)) return json(res, 429, { ok: false, error: "slow down a little" }, reqId);
+      try {
+        const info = await fetchMediaInfo(target);
+        return json(res, 200, { ok: true, ...info }, reqId);
+      } catch (e) {
+        return json(res, 422, { ok: false, error: e instanceof Error ? e.message.slice(0, 300) : "could not read that link" }, reqId);
+      }
+    }
+
+    if (req.method === "GET" && path === "/api/subs") {
+      const target = String(url.searchParams.get("url") || "").trim();
+      const lang = String(url.searchParams.get("lang") || "en").replace(/[^a-zA-Z-]/g, "").slice(0, 12) || "en";
+      const fmtParam = String(url.searchParams.get("format") || "srt");
+      const format = ["srt", "vtt", "txt"].includes(fmtParam) ? fmtParam : "srt";
+      const name =
+        String(url.searchParams.get("name") || "subtitles")
+          .replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
+          .slice(0, 150) || "subtitles";
+      if (!/^https?:\/\/\S{4,2048}$/i.test(target)) return json(res, 400, { ok: false, error: "invalid url" }, reqId);
+      if (rateLimited(`subs:${clientIp(req)}`)) return json(res, 429, { ok: false, error: "slow down a little" }, reqId);
+      try {
+        const out = await fetchSubtitles(target, lang, format);
+        const body = Buffer.from(out.text, "utf8");
+        cors(res);
+        res.writeHead(200, {
+          "Content-Type": out.mime,
+          "Content-Length": body.length,
+          "Content-Disposition": contentDisposition(`${name}.${out.ext}`),
+          "Cache-Control": "no-store",
+        });
+        res.end(body);
+        return;
+      } catch (e) {
+        return json(res, 422, { ok: false, error: e instanceof Error ? e.message.slice(0, 300) : "no subtitles found" }, reqId);
+      }
+    }
+
     if (req.method === "POST" && (path === "/api/jobs" || path === "/api/" || path === "/api")) {
       const body = await readBody(req);
       const made = makeJob(body, reqId);
@@ -907,8 +955,15 @@ async function handle(req, res) {
           return json(res, 409, { ok: false, error: "file not ready" }, reqId);
         }
         const st = statSync(job.filepath);
-        let filename = job.filename || basename(job.filepath);
         const actualExt = extname(job.filepath) || (job.mode === "audio" ? ".mp3" : ".mp4");
+        const wanted = String(url.searchParams.get("name") || "")
+          .replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 180);
+        let filename = wanted
+          ? `${wanted.replace(/\.[a-z0-9]{2,4}$/i, "")}${actualExt}`
+          : job.filename || basename(job.filepath);
         if (!/\.(mp4|mp3|m4a|webm|wav|ogg|opus|flac|mkv|mov|avi)$/i.test(filename)) {
           filename = `${filename}${actualExt}`;
         }

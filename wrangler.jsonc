@@ -10,7 +10,7 @@
     "run_worker_first": ["/api/*"]
   },
   "vars": {
-    "SLUGFETCH_ENGINE_URL": "https://undo-administrator-waters-harold.trycloudflare.com"
+    "SLUGFETCH_ENGINE_URL": ""
   },
   "containers": [
     {

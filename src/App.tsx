@@ -5,7 +5,8 @@ import {
   Toggle,
   Segment,
   Toasts,
-  ServerBanner,
+  EngineStatus,
+  Modal,
   ConfirmDialog,
   QueuePanel,
   SideNav,
@@ -15,6 +16,10 @@ import {
   type QueueActions,
 } from "./ui";
 import SlugLogo from "./SlugLogo";
+import ClipTools from "./ClipTools";
+import Studio, { type ReadyFile } from "./Studio";
+import { convertLocally } from "./local/ffmpeg";
+import { applyTemplate, titleFromServerName, extOf, DEFAULT_TEMPLATE, TEMPLATE_TOKENS } from "./local/naming";
 import { SlugsAiLauncher, SlugsAiWidget } from "./SlugsAI";
 import type { AiSettingChange } from "./ai";
 import { parseLink, platformLabel, platformBadge, extractUrls, SUPPORTED_PLATFORMS, type ParsedLink } from "./links";
@@ -41,6 +46,9 @@ import {
   formatBytes,
   formatSpeed,
   formatEta,
+  isEngineOfflineError,
+  isTransientError,
+  namedFileUrl,
   type DownloadMode,
   type ServerHealth,
   type PaymentsConfig,
@@ -58,7 +66,21 @@ interface HistoryItem {
   size?: number;
 }
 
-type Page = "save" | "remux" | "settings" | "donate" | "checkout" | "updates" | "about" | "history";
+type Page = "save" | "remux" | "studio" | "settings" | "donate" | "checkout" | "updates" | "about" | "history";
+type SettingsSection = "appearance" | "video" | "audio" | "saving" | "names" | "processing" | "signin" | "advanced";
+
+const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
+  { id: "appearance", label: "appearance" },
+  { id: "video", label: "video" },
+  { id: "audio", label: "audio" },
+  { id: "saving", label: "saving" },
+  { id: "names", label: "file names" },
+  { id: "processing", label: "processing" },
+  { id: "signin", label: "platform sign-in" },
+  { id: "advanced", label: "advanced" },
+];
+
+const READY_KEY = "slugfetch-ready-queue";
 type Theme = "auto" | "light" | "dark";
 type Quality = "8k" | "4k" | "1440p" | "1080p" | "720p" | "480p" | "360p" | "240p" | "144p";
 type Codec = "h264+aac" | "av1+opus" | "vp9+opus";
@@ -97,6 +119,7 @@ interface Settings {
   dontContributeAnalytics: boolean;
   enableDebug: boolean;
   clipboardSniff: boolean;
+  filenameTemplate: string;
   settingsVersion: number;
 }
 
@@ -130,6 +153,7 @@ const defaultSettings: Settings = {
   dontContributeAnalytics: false,
   enableDebug: false,
   clipboardSniff: true,
+  filenameTemplate: DEFAULT_TEMPLATE,
   settingsVersion: SETTINGS_VERSION,
 };
 
@@ -234,6 +258,25 @@ function loadHistory(): HistoryItem[] {
   }
 }
 
+function loadReadyQueue(): QueueItem[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(READY_KEY) || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((i) => i && typeof i.url === "string" && i.url.startsWith("http"))
+      .slice(0, 100)
+      .map((i) => ({
+        ...i,
+        status: "waiting" as const,
+        statusText: "waiting for engine",
+        progress: 0,
+        error: undefined,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 function App() {
   const { path, hash, search, navigate } = useRoute();
   const [settings, setSettings] = useState<Settings>(() => {
@@ -262,7 +305,10 @@ function App() {
   const [trimStart, setTrimStart] = useState("");
   const [trimEnd, setTrimEnd] = useState("");
   const [wantSubs, setWantSubs] = useState(false);
-  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [queue, setQueue] = useState<QueueItem[]>(loadReadyQueue);
+  const [settingsOpen, setSettingsOpen] = useState(() => window.location.pathname.startsWith("/settings"));
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
+  const settingsScrollRef = useRef<HTMLDivElement>(null);
   const [history, setHistory] = useState<HistoryItem[]>(loadHistory);
   const [files, setFiles] = useState<File[]>([]);
   const [remuxTarget, setRemuxTarget] = useState("mp4");
@@ -307,26 +353,47 @@ function App() {
   const queueLock = useRef(false);
   const abortRef = useRef<Map<string, AbortController>>(new Map());
   const pauseRef = useRef<Set<string>>(new Set());
+  const healthRef = useRef<ServerHealth | null>(null);
 
   queueRef.current = queue;
+  healthRef.current = health;
 
   const page: Page =
     path === "/" ? "save" :
     path === "/remux" ? "remux" :
     path === "/history" ? "history" :
-    path.startsWith("/settings") ? "settings" :
+    path === "/studio" ? "studio" :
+    path.startsWith("/settings") ? "save" :
     path.startsWith("/about") ? "about" :
     path.startsWith("/updates") ? "updates" :
     path === "/donate" ? "donate" :
     path === "/checkout" ? "checkout" :
     "save";
 
+  const openSettings = useCallback((section: SettingsSection = "appearance") => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+    setTimeout(() => {
+      document.getElementById(`settings-${section}`)?.scrollIntoView({ block: "start" });
+    }, 60);
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (window.location.pathname.startsWith("/settings")) navigate("/");
+  }, [navigate]);
+
   const setPage = (p: Page) => {
+    if (p === "settings") {
+      openSettings();
+      return;
+    }
     const to: Record<Page, string> = {
       save: "/",
       remux: "/remux",
+      studio: "/studio",
       history: "/history",
-      settings: "/settings/appearance",
+      settings: "/",
       donate: "/donate",
       checkout: "/checkout",
       updates: "/updates#betarelease-0.1.0",
@@ -345,6 +412,32 @@ function App() {
   useEffect(() => {
     localStorage.setItem("slugfetch-bg", JSON.stringify(bg));
   }, [bg]);
+
+  useEffect(() => {
+    try {
+      const ready = queue
+        .filter((i) => !i.isLocal && i.url.startsWith("http") && (i.status === "queued" || i.status === "waiting"))
+        .map((i) => ({
+          id: i.id,
+          name: i.name,
+          url: i.url,
+          platform: i.platform,
+          kind: i.kind,
+          mode: i.mode,
+          quality: i.quality,
+          format: i.format,
+          mobile: i.mobile,
+          startTime: i.startTime,
+          endTime: i.endTime,
+          subtitles: i.subtitles,
+          subtitleLang: i.subtitleLang,
+        }));
+      if (ready.length) localStorage.setItem(READY_KEY, JSON.stringify(ready));
+      else localStorage.removeItem(READY_KEY);
+    } catch {
+      void 0;
+    }
+  }, [queue]);
 
   useEffect(() => {
     historyRef.current = history;
@@ -408,6 +501,8 @@ function App() {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
   }, []);
 
+  const hasWaiting = queue.some((i) => i.status === "waiting");
+
   useEffect(() => {
     let alive = true;
     const ping = async () => {
@@ -415,12 +510,24 @@ function App() {
       if (alive) setHealth(h);
     };
     void ping();
-    const t = setInterval(ping, 20000);
+    const t = setInterval(ping, hasWaiting ? 8000 : 20000);
     return () => {
       alive = false;
       clearInterval(t);
     };
-  }, []);
+  }, [hasWaiting]);
+
+  useEffect(() => {
+    if (!health?.ok) return;
+    setQueue((q) => {
+      if (!q.some((i) => i.status === "waiting")) return q;
+      const next = q.map((i) =>
+        i.status === "waiting" ? { ...i, status: "queued" as const, statusText: "queued", error: undefined } : i
+      );
+      queueRef.current = next;
+      return next;
+    });
+  }, [health?.ok]);
 
   const patchQueue = useCallback((id: string, patch: Partial<QueueItem>) => {
     setQueue((q) => {
@@ -446,6 +553,22 @@ function App() {
     });
   }, []);
 
+  const finalName = useCallback(
+    (item: QueueItem, serverName: string | undefined, height?: number | null, fps?: number | null) => {
+      const raw = serverName || item.localName || item.name;
+      const ext = extOf(raw) || (item.mode === "audio" ? item.format || "mp3" : "mp4");
+      const base = applyTemplate(settings.filenameTemplate, {
+        title: item.isLocal ? titleFromServerName(item.name) : titleFromServerName(raw),
+        platform: item.platform,
+        res: height ? `${height}p` : item.mode === "audio" ? "audio" : item.quality || "",
+        fps,
+        format: ext,
+      });
+      return { base, full: `${base}.${ext}` };
+    },
+    [settings.filenameTemplate]
+  );
+
   const processQueue = useCallback(async () => {
     if (queueLock.current) return;
     queueLock.current = true;
@@ -454,19 +577,60 @@ function App() {
         const next = queueRef.current.find((i) => i.status === "queued" && !pauseRef.current.has(i.id));
         if (!next) break;
 
-        if (pauseRef.current.has(next.id)) {
-          patchQueue(next.id, { status: "paused" });
+        const engineDown = healthRef.current ? !healthRef.current.ok : false;
+        const runLocal =
+          !!next.isLocal &&
+          !!next.localFile &&
+          (settings.localProcessing === "forced" || (settings.localProcessing !== "disabled" && engineDown));
+
+        if (!next.isLocal && engineDown) {
+          patchQueue(next.id, { status: "waiting", statusText: "waiting for engine", progress: 0 });
           continue;
         }
 
         const controller = new AbortController();
         abortRef.current.set(next.id, controller);
-        patchQueue(next.id, { status: "processing", progress: 0, statusText: "starting", error: undefined });
+        patchQueue(next.id, { status: "processing", progress: 0, statusText: runLocal ? "loading local engine" : "starting", error: undefined });
 
         const resolvedMode: DownloadMode =
           next.mode || (mode === "auto" ? (next.kind === "audio" ? "audio" : "auto") : mode);
+        const autoSave = settings.savingMethod === "download";
 
         try {
+          if (runLocal && next.localFile) {
+            const target = next.remuxTarget || "mp4";
+            const out = await convertLocally(
+              next.localFile,
+              next.name,
+              target,
+              parseInt(settings.audioBitrate, 10) || 192,
+              (pct, status) => patchQueue(next.id, { progress: pct, statusText: status, status: "processing" }),
+              controller.signal
+            );
+            abortRef.current.delete(next.id);
+            const blobUrl = URL.createObjectURL(out.blob);
+            const named = finalName({ ...next, platform: "local file" }, out.filename);
+            const done: Partial<QueueItem> = {
+              status: "done",
+              progress: 100,
+              fileUrl: blobUrl,
+              filename: named.full,
+              total: out.blob.size,
+              loaded: out.blob.size,
+              statusText: autoSave ? "saved" : "ready",
+              speed: 0,
+              eta: 0,
+              saved: autoSave,
+            };
+            patchQueue(next.id, done);
+            pushHistory({ ...next, ...done } as QueueItem);
+            if (autoSave) {
+              saveToDisk(blobUrl, named.full);
+              toast(`saved ${named.full}`);
+            }
+            continue;
+          }
+
           const result = await downloadMedia(
             {
               url: next.url,
@@ -476,10 +640,10 @@ function App() {
               container: settings.youtubeContainer,
               mobile: next.mobile ?? mobileAudio,
               bitrate: settings.audioBitrate,
-              startTime: trimStart.trim() || undefined,
-              endTime: trimEnd.trim() || undefined,
-              subtitles: wantSubs,
-              subtitleLang: settings.preferredSubtitle,
+              startTime: next.startTime || undefined,
+              endTime: next.endTime || undefined,
+              subtitles: !!next.subtitles,
+              subtitleLang: next.subtitleLang || settings.preferredSubtitle,
               isLocal: next.isLocal,
               localFile: next.localFile,
               localName: next.localName,
@@ -511,12 +675,15 @@ function App() {
           }
 
           if (result.ok) {
-            const autoSave = settings.savingMethod === "download";
+            const named = finalName({ ...next, mode: resolvedMode }, result.filename, result.height, result.fps);
+            const fileUrl = result.fileUrl ? namedFileUrl(result.fileUrl, named.base) : undefined;
             const done: Partial<QueueItem> = {
               status: "done",
               progress: 100,
-              fileUrl: result.fileUrl,
-              filename: result.filename,
+              fileUrl,
+              filename: named.full,
+              height: result.height,
+              fps: result.fps,
               total: result.size ?? next.total,
               loaded: result.size ?? next.total,
               statusText: autoSave ? "saved" : "ready",
@@ -525,10 +692,10 @@ function App() {
               saved: autoSave,
             };
             patchQueue(next.id, done);
-            pushHistory({ ...next, ...done, filename: result.filename || next.name } as QueueItem);
-            if (autoSave && result.fileUrl) {
-              saveToDisk(result.fileUrl, result.filename);
-              toast(`saved ${result.filename || next.name}`);
+            pushHistory({ ...next, ...done } as QueueItem);
+            if (autoSave && fileUrl) {
+              saveToDisk(fileUrl, named.full);
+              toast(`saved ${named.full}`);
             }
           } else if (result.status === "cancelled") {
             patchQueue(next.id, {
@@ -536,6 +703,27 @@ function App() {
               progress: 0,
               statusText: pauseRef.current.has(next.id) ? "paused" : "cancelled",
             });
+          } else if (!next.isLocal && isEngineOfflineError(result.error)) {
+            patchQueue(next.id, {
+              status: "waiting",
+              progress: 0,
+              statusText: "waiting for engine",
+              error: "the engine dropped offline, this starts again on its own when it's back",
+            });
+            setHealth({ ok: false, error: result.error });
+          } else if (isTransientError(result.error) && (next.retries || 0) < 2) {
+            const tries = (next.retries || 0) + 1;
+            patchQueue(next.id, {
+              status: "waiting",
+              progress: 0,
+              retries: tries,
+              statusText: `retrying (${tries}/2)`,
+              error: result.error,
+            });
+            setTimeout(() => {
+              const cur = queueRef.current.find((i) => i.id === next.id);
+              if (cur?.status === "waiting") patchQueue(next.id, { status: "queued", statusText: "queued" });
+            }, 5000 * tries);
           } else {
             patchQueue(next.id, { status: "error", error: result.error || "download failed", statusText: "error" });
           }
@@ -543,6 +731,8 @@ function App() {
           abortRef.current.delete(next.id);
           if (pauseRef.current.has(next.id)) {
             patchQueue(next.id, { status: "paused", statusText: "paused" });
+          } else if (e instanceof DOMException && e.name === "AbortError") {
+            patchQueue(next.id, { status: "cancelled", statusText: "cancelled", progress: 0 });
           } else {
             const msg = e instanceof Error ? e.message : String(e);
             patchQueue(next.id, { status: "error", error: msg, statusText: "error" });
@@ -565,10 +755,9 @@ function App() {
     settings.preferredSubtitle,
     settings.savingMethod,
     settings.youtubeContainer,
+    settings.localProcessing,
     mobileAudio,
-    trimStart,
-    trimEnd,
-    wantSubs,
+    finalName,
     patchQueue,
     pushHistory,
     toast,
@@ -588,11 +777,16 @@ function App() {
       platform: platformLabel(link.platform),
       kind: link.kind,
       progress: 0,
-      status: "queued",
+      status: health && !health.ok ? "waiting" : "queued",
+      statusText: health && !health.ok ? "waiting for engine" : "queued",
       mode,
       quality,
       format: audioFmt,
       mobile: mobileAudio,
+      startTime: trimStart.trim() || undefined,
+      endTime: trimEnd.trim() || undefined,
+      subtitles: wantSubs,
+      subtitleLang: settings.preferredSubtitle,
       ...overrides,
     };
     setQueue((q) => {
@@ -654,6 +848,43 @@ function App() {
     pauseRef.current.delete(id);
     patchQueue(id, { status: 'queued', progress: 0, statusText: 'queued', error: undefined, saved: false });
   }, [patchQueue]);
+
+  const prioritizeItem = useCallback((id: string) => {
+    setQueue((q) => {
+      const item = q.find((i) => i.id === id);
+      if (!item) return q;
+      const rest = q.filter((i) => i.id !== id);
+      const at = rest.findIndex((i) => i.status === "queued" || i.status === "waiting");
+      const next = at < 0 ? [...rest, item] : [...rest.slice(0, at), item, ...rest.slice(at)];
+      queueRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const pauseAll = useCallback(() => {
+    for (const i of queueRef.current) {
+      if (i.status === "processing" || i.status === "queued") {
+        pauseRef.current.add(i.id);
+        abortRef.current.get(i.id)?.abort();
+      }
+    }
+    setQueue((q) => {
+      const next = q.map((i) => (i.status === "processing" || i.status === "queued" ? { ...i, status: "paused" as const, statusText: "paused" } : i));
+      queueRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const resumeAll = useCallback(() => {
+    for (const i of queueRef.current) if (i.status === "paused") pauseRef.current.delete(i.id);
+    setQueue((q) => {
+      const next = q.map((i) =>
+        i.status === "paused" ? { ...i, status: "queued" as const, statusText: "queued", progress: 0, error: undefined, saved: false } : i
+      );
+      queueRef.current = next;
+      return next;
+    });
+  }, []);
 
   const removeItem = useCallback((id: string) => {
     pauseRef.current.delete(id);
@@ -1075,10 +1306,31 @@ function App() {
       resume: resumeItem,
       cancel: cancelItem,
       remove: removeItem,
+      prioritize: prioritizeItem,
       slowReverb: (item, speed, reverb) => void slowReverbItem(item, speed, reverb),
     }),
-    [saveItem, pauseItem, resumeItem, cancelItem, removeItem, slowReverbItem]
+    [saveItem, pauseItem, resumeItem, cancelItem, removeItem, prioritizeItem, slowReverbItem]
   );
+
+  const readyFiles = useMemo<ReadyFile[]>(
+    () =>
+      queue
+        .filter((i) => i.status === "done" && i.fileUrl)
+        .map((i) => ({ id: i.id, name: i.filename || i.name, url: i.fileUrl as string })),
+    [queue]
+  );
+
+  const waitingCount = queue.filter((i) => i.status === "waiting").length;
+  const engineOk = !!health?.ok;
+  const canDonate = !!payments?.configured && (payments.mode === "live" || isLocalHost());
+
+  const templatePreview = applyTemplate(settings.filenameTemplate, {
+    title: "never gonna give you up",
+    platform: "youtube",
+    res: "1080p",
+    fps: 30,
+    format: "mp4",
+  });
 
 
   const topRightMenu = (
@@ -1178,7 +1430,7 @@ function App() {
           <button onClick={() => setPage("save")} className="text-[11px] px-2 py-1 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-900 transition-colors">home</button>
           <button onClick={() => setPage("history")} className="text-[11px] px-2 py-1 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-900 transition-colors">history</button>
           <button onClick={() => setPage("remux")} className="text-[11px] px-2 py-1 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-900 transition-colors">remux</button>
-          <button onClick={() => setPage("settings")} className="text-[11px] px-2 py-1 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-900 transition-colors">settings</button>
+          <button onClick={() => { setShowMenu(false); setPage("settings"); }} className="text-[11px] px-2 py-1 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-900 transition-colors">settings</button>
         </div>
       </div>
     </div>
@@ -1226,9 +1478,8 @@ function App() {
   return (
     <div className="min-h-screen text-zinc-900 dark:text-zinc-100 font-sans antialiased relative">
       <Background colors={bg} />
-      <SideNav page={page} onNavigate={(p) => setPage(p as Page)} />
-      <MobileNav page={page} onNavigate={(p) => setPage(p as Page)} />
-      <MobileNav page={page} onNavigate={(p) => setPage(p as Page)} />
+      <SideNav page={settingsOpen ? "settings" : page} onNavigate={(p) => setPage(p as Page)} />
+      <MobileNav page={settingsOpen ? "settings" : page} onNavigate={(p) => setPage(p as Page)} />
       {topRightMenu}
       <BgCustomizer bg={bg} setBg={setBg} defaultBg={defaultBg} open={showBgPanel} setOpen={setShowBgPanel} />
       <Toasts items={toasts} />
@@ -1246,6 +1497,342 @@ function App() {
           apply: applyAiSetting,
         }}
       />
+      <Modal open={settingsOpen} onClose={closeSettings} title="settings" wide>
+        <div className="flex flex-col sm:flex-row h-full max-h-[calc(92vh-4rem)] sm:max-h-[calc(86vh-4rem)]">
+          <nav className="shrink-0 sm:w-48 flex sm:flex-col gap-1 overflow-x-auto sm:overflow-visible px-4 sm:px-3 py-3 border-b sm:border-b-0 sm:border-r border-zinc-200 dark:border-zinc-800">
+            {SETTINGS_SECTIONS.map((sec) => (
+              <button
+                key={sec.id}
+                onClick={() => {
+                  setSettingsSection(sec.id);
+                  document.getElementById(`settings-${sec.id}`)?.scrollIntoView({ behavior: settings.reduceMotion ? "auto" : "smooth", block: "start" });
+                }}
+                className={cn(
+                  "shrink-0 text-left px-3 py-2 rounded-xl text-sm whitespace-nowrap transition-colors",
+                  settingsSection === sec.id
+                    ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900"
+                    : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                )}
+              >
+                {sec.label}
+              </button>
+            ))}
+          </nav>
+          <div
+            ref={settingsScrollRef}
+            onScroll={(e) => {
+              const top = e.currentTarget.getBoundingClientRect().top;
+              let current: SettingsSection = SETTINGS_SECTIONS[0].id;
+              for (const sec of SETTINGS_SECTIONS) {
+                const el = document.getElementById(`settings-${sec.id}`);
+                if (el && el.getBoundingClientRect().top - top < 120) current = sec.id;
+              }
+              if (current !== settingsSection) setSettingsSection(current);
+            }}
+            className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-8 py-6"
+          >
+            <div className="space-y-10 pb-10">
+              <section id="settings-appearance" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">appearance</h2>
+                <div className="space-y-4">
+                  <div>
+                    <p className="text-sm mb-2">theme</p>
+                    <Segment
+                      options={[
+                        { id: "auto", label: "auto" },
+                        { id: "light", label: "light" },
+                        { id: "dark", label: "dark" },
+                      ]}
+                      value={settings.theme}
+                      onChange={(v) => update("theme", v)}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm">clipboard auto-detect</p>
+                      <p className="text-xs text-zinc-500">prefill link field when a media url is copied</p>
+                    </div>
+                    <Toggle checked={settings.clipboardSniff} onChange={(v) => update("clipboardSniff", v)} />
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm">automatic language</p>
+                      <p className="text-xs text-zinc-500">use browser language when available</p>
+                    </div>
+                    <Toggle checked={settings.languageAuto} onChange={(v) => update("languageAuto", v)} />
+                  </div>
+                </div>
+              </section>
+
+              <section className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">accessibility</h2>
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm">reduce motion</p>
+                      <p className="text-xs text-zinc-500">disable animations when possible</p>
+                    </div>
+                    <Toggle checked={settings.reduceMotion} onChange={(v) => update("reduceMotion", v)} />
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm">don't open the queue automatically</p>
+                      <p className="text-xs text-zinc-500">keep queue closed when new items arrive</p>
+                    </div>
+                    <Toggle checked={settings.dontOpenQueue} onChange={(v) => update("dontOpenQueue", v)} />
+                  </div>
+                </div>
+              </section>
+
+              <section id="settings-video" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">video</h2>
+                <div className="space-y-4">
+                  <div>
+                    <p className="text-sm mb-2">preferred quality</p>
+                    <div className="flex flex-wrap gap-1">
+                      {(["8k", "4k", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p"] as Quality[]).map((q) => (
+                        <button
+                          key={q}
+                          onClick={() => update("videoQuality", q)}
+                          className={cn("px-2.5 py-1 rounded-md text-xs font-medium", settings.videoQuality === q ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "bg-zinc-100 dark:bg-zinc-800")}
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <p className="text-sm mb-2">container</p>
+                    <Segment
+                      options={[
+                        { id: "auto", label: "auto" },
+                        { id: "mp4", label: "mp4" },
+                        { id: "webm", label: "webm" },
+                        { id: "mkv", label: "mkv" },
+                      ]}
+                      value={settings.youtubeContainer}
+                      onChange={(v) => update("youtubeContainer", v)}
+                    />
+                  </div>
+                </div>
+              </section>
+
+              <section id="settings-audio" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">audio</h2>
+                <div className="space-y-4">
+                  <div>
+                    <p className="text-sm mb-2">format</p>
+                    <Segment
+                      options={[
+                        { id: "best", label: "best" },
+                        { id: "mp3", label: "mp3" },
+                        { id: "ogg", label: "ogg" },
+                        { id: "wav", label: "wav" },
+                        { id: "opus", label: "opus" },
+                        { id: "flac", label: "flac" },
+                      ]}
+                      value={settings.audioFormat}
+                      onChange={(v) => update("audioFormat", v)}
+                    />
+                  </div>
+                  <div>
+                    <p className="text-sm mb-2">bitrate</p>
+                    <div className="flex flex-wrap gap-1">
+                      {(["320kb/s", "256kb/s", "128kb/s", "96kb/s", "64kb/s", "8kb/s"] as Bitrate[]).map((b) => (
+                        <button
+                          key={b}
+                          onClick={() => update("audioBitrate", b)}
+                          className={cn("px-2.5 py-1 rounded-md text-xs font-medium", settings.audioBitrate === b ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "bg-zinc-100 dark:bg-zinc-800")}
+                        >
+                          {b}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section id="settings-saving" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">saving</h2>
+                <div className="space-y-4">
+                  <div>
+                    <p className="text-sm mb-2">when a file finishes</p>
+                    <Segment
+                      options={[
+                        { id: "download", label: "download it" },
+                        { id: "ask", label: "wait for me" },
+                      ]}
+                      value={settings.savingMethod === "download" ? "download" : "ask"}
+                      onChange={(v) => update("savingMethod", v)}
+                    />
+                    <p className="text-xs text-zinc-500 mt-2">
+                      {settings.savingMethod === "download"
+                        ? "finished files drop straight into your browser downloads at 100%."
+                        : "finished files wait in the queue until you press save."}
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              <section id="settings-names" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">file names</h2>
+                <div className="space-y-3">
+                  <p className="text-xs text-zinc-500 leading-relaxed">
+                    build your own naming pattern so batch downloads and history stay organized. tap a token to add it.
+                  </p>
+                  <input
+                    value={settings.filenameTemplate}
+                    onChange={(e) => update("filenameTemplate", e.target.value.slice(0, 120))}
+                    spellCheck={false}
+                    placeholder={DEFAULT_TEMPLATE}
+                    aria-label="filename template"
+                    className="w-full h-10 px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white/70 dark:bg-zinc-900/70 font-mono text-sm outline-none focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/15 transition-all"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {TEMPLATE_TOKENS.map((t) => (
+                      <button
+                        key={t}
+                        onClick={() => {
+                          const cur = settings.filenameTemplate.trim();
+                          update("filenameTemplate", cur ? `${cur}_${t}` : t);
+                        }}
+                        className="px-2 py-1 rounded-lg text-[11px] font-mono bg-zinc-100 dark:bg-zinc-800 hover:bg-emerald-500/15 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
+                      >
+                        {t}
+                      </button>
+                    ))}
+                    <button onClick={() => update("filenameTemplate", DEFAULT_TEMPLATE)} className="px-2 py-1 rounded-lg text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors">
+                      reset
+                    </button>
+                  </div>
+                  <p className="text-xs text-zinc-500">
+                    preview: <span className="font-mono text-zinc-800 dark:text-zinc-200">{templatePreview}.mp4</span>
+                  </p>
+                </div>
+              </section>
+
+              <section id="settings-processing" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">processing</h2>
+                <div className="space-y-2">
+                  <p className="text-sm">where files get converted</p>
+                  <Segment
+                    options={[
+                      { id: "preferred", label: "automatic" },
+                      { id: "forced", label: "always in browser" },
+                      { id: "disabled", label: "engine only" },
+                    ]}
+                    value={settings.localProcessing}
+                    onChange={(v) => update("localProcessing", v)}
+                  />
+                  <p className="text-xs text-zinc-500 leading-relaxed">
+                    {settings.localProcessing === "preferred"
+                      ? "uses the engine when it's online and your browser when it isn't."
+                      : settings.localProcessing === "forced"
+                        ? "everything converts on this device, nothing is uploaded."
+                        : "only the engine converts. if it's offline, converting waits."}
+                  </p>
+                </div>
+              </section>
+
+              <section id="settings-signin" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">platform sign-in</h2>
+                <div className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/50 space-y-3">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <p className="text-sm flex items-center gap-2">
+                        cookies.txt
+                        <span
+                          className={cn(
+                            "px-1.5 py-0.5 rounded text-[10px] font-medium",
+                            health?.cookies
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                              : "bg-zinc-200 dark:bg-zinc-800 text-zinc-500"
+                          )}
+                        >
+                          {health?.cookies ? "loaded" : "not set"}
+                        </span>
+                      </p>
+                      <p className="text-xs text-zinc-500 mt-1 leading-relaxed">
+                        instagram, facebook, snapchat and private vimeo links only open for a signed-in session. export a
+                        netscape cookies.txt from a browser where you are logged in and drop it here. it stays on your own
+                        machine, next to the engine.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={() => cookieFileRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-sm transition-colors"
+                    >
+                      {health?.cookies ? "replace file" : "load cookies.txt"}
+                    </button>
+                    {health?.cookies && (
+                      <button
+                        onClick={async () => {
+                          await clearCookies();
+                          setHealth(await checkHealth());
+                          toast("cookies removed");
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 text-sm hover:bg-red-500/20 transition-colors"
+                      >
+                        remove
+                      </button>
+                    )}
+                    <input
+                      ref={cookieFileRef}
+                      type="file"
+                      accept=".txt,text/plain"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (f) {
+                          const r = await uploadCookies(f);
+                          toast(r.ok ? "cookies loaded" : r.error || "could not read that file");
+                          setHealth(await checkHealth());
+                        }
+                        e.target.value = "";
+                      }}
+                    />
+                  </div>
+                </div>
+              </section>
+
+              <section id="settings-advanced" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">advanced</h2>
+                <div className="space-y-4">
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => {
+                        const blob = new Blob([JSON.stringify(settings, null, 2)], { type: "application/json" });
+                        const a = document.createElement("a");
+                        a.href = URL.createObjectURL(blob);
+                        a.download = "slugfetch-settings.json";
+                        a.click();
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-sm"
+                    >
+                      export
+                    </button>
+                    <button
+                      onClick={() => setConfirmWipe("reset")}
+                      className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 text-sm hover:bg-red-500/20 transition-colors"
+                    >
+                      reset
+                    </button>
+                    <button
+                      onClick={() => setConfirmWipe("clear")}
+                      className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 text-sm hover:bg-red-500/20 transition-colors"
+                    >
+                      clear cache
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+            </div>
+          </div>
+        </div>
+      </Modal>
       <ConfirmDialog
         open={confirmWipe !== null}
         title="[ warning ]"
@@ -1264,7 +1851,7 @@ function App() {
                 <p className="text-sm text-zinc-500 dark:text-zinc-400 text-center max-w-sm">the BEST downloadable videos and audio content.</p>
               </div>
 
-              <ServerBanner health={health} local={isLocalHost()} />
+              <EngineStatus health={health} local={isLocalHost()} waiting={waitingCount} />
 
               <div className="flex items-center justify-between mb-2">
                 <button
@@ -1451,40 +2038,32 @@ function App() {
                 </button>
                 <button
                   onClick={() => setShowAdvanced((s) => !s)}
-                  className="h-8 px-2.5 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition-colors"
+                  className={cn(
+                    "h-8 px-2.5 rounded-lg text-xs transition-colors",
+                    showAdvanced || trimStart || trimEnd || wantSubs
+                      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 ring-1 ring-emerald-500/40"
+                      : "bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700"
+                  )}
                 >
-                  {showAdvanced ? "hide options" : "clip · subs"}
+                  {showAdvanced ? "hide options" : trimStart || trimEnd ? "clip set" : "clip · subs"}
                 </button>
               </div>
 
               {showAdvanced && (
-                <div className="mt-3 p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/50 space-y-3">
-                  <div>
-                    <p className="text-xs text-zinc-500 mb-1.5">trim / clip (optional, hh:mm:ss or seconds)</p>
-                    <div className="flex gap-2">
-                      <input value={trimStart} onChange={(e) => setTrimStart(e.target.value)} placeholder="start" className="flex-1 h-8 px-2 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700" />
-                      <input value={trimEnd} onChange={(e) => setTrimEnd(e.target.value)} placeholder="end" className="flex-1 h-8 px-2 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700" />
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm">download subtitles</p>
-                      <p className="text-xs text-zinc-500">embed / save .srt when available</p>
-                    </div>
-                    <Toggle checked={wantSubs} onChange={setWantSubs} />
-                  </div>
-                  {wantSubs && (
-                    <select
-                      value={settings.preferredSubtitle}
-                      onChange={(e) => update("preferredSubtitle", e.target.value)}
-                      className="w-full h-8 px-2 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700"
-                    >
-                      {["none", "en", "es", "fr", "de", "pt", "ja", "ko", "zh", "ru", "ar"].map((l) => (
-                        <option key={l} value={l}>{l === "none" ? "auto / any" : l}</option>
-                      ))}
-                    </select>
-                  )}
-                </div>
+                <ClipTools
+                  url={url.trim()}
+                  valid={!batchMode && isValidMediaUrl(url)}
+                  engineOk={engineOk}
+                  trimStart={trimStart}
+                  setTrimStart={setTrimStart}
+                  trimEnd={trimEnd}
+                  setTrimEnd={setTrimEnd}
+                  wantSubs={wantSubs}
+                  setWantSubs={setWantSubs}
+                  subLang={settings.preferredSubtitle}
+                  setSubLang={(v) => update("preferredSubtitle", v)}
+                  toast={toast}
+                />
               )}
 
               <div className="mt-6">
@@ -1528,7 +2107,7 @@ function App() {
                         <span className="inline-block w-1.5 h-1.5 rounded-full bg-fuchsia-500 align-middle mx-1 ml-3" /> audio
                         <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400 align-middle mx-1 ml-3" /> needs a
                         signed-in cookies.txt (
-                        <button onClick={() => setPage("settings")} className="underline underline-offset-2 hover:text-zinc-600 dark:hover:text-zinc-300">
+                        <button onClick={() => openSettings("signin")} className="underline underline-offset-2 hover:text-zinc-600 dark:hover:text-zinc-300">
                           set it up
                         </button>
                         )
@@ -1543,12 +2122,15 @@ function App() {
                   <span>remux a file</span>
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 8l4 4m0 0l-4 4m4-4H3" /></svg>
                 </button>
+                <button onClick={() => setPage("studio")} className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition-colors">
+                  studio
+                </button>
                 <button onClick={() => setPage("history")} className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition-colors">
                   history
                 </button>
               </div>
 
-              <QueuePanel queue={queue} actions={queueActions} onClearDone={clearDone} premium={!!account?.premium} />
+              <QueuePanel queue={queue} actions={queueActions} onClearDone={clearDone} onPauseAll={pauseAll} onResumeAll={resumeAll} premium={!!account?.premium} />
 
               <div className="mt-10 text-center">
                 <button onClick={() => navigate("/about/terms")} className="text-xs text-zinc-400 dark:text-zinc-500 underline underline-offset-4 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors">
@@ -1568,11 +2150,19 @@ function App() {
                 </div>
                 <h1 className="text-xl font-semibold">remux & convert</h1>
                 <p className="text-sm text-zinc-500 mt-1">
-                  ffmpeg conversion on your own slugfetch engine · nothing is sent to third parties
+                  ffmpeg conversion on the engine or right in your browser
                 </p>
               </div>
 
-              <ServerBanner health={health} local={isLocalHost()} />
+              <div className="mb-4 px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/50 text-xs text-zinc-500 leading-relaxed">
+                {settings.localProcessing === "forced"
+                  ? "converting in your browser. files never leave this device."
+                  : engineOk
+                    ? "converting on the slugfetch engine. if it goes offline, your browser takes over automatically."
+                    : settings.localProcessing === "disabled"
+                      ? "the engine is offline and in-browser converting is turned off in settings."
+                      : "engine offline, so converting runs in your browser instead. bigger videos take a little longer."}
+              </div>
 
               <p className="text-xs text-zinc-500 mb-2">target format</p>
               <div className="grid grid-cols-3 gap-2 mb-4">
@@ -1625,7 +2215,7 @@ function App() {
                 </p>
               )}
 
-              <QueuePanel queue={queue} actions={queueActions} onClearDone={clearDone} title="conversion queue" premium={!!account?.premium} />
+              <QueuePanel queue={queue} actions={queueActions} onClearDone={clearDone} onPauseAll={pauseAll} onResumeAll={resumeAll} title="conversion queue" premium={!!account?.premium} />
 
               <div className="mt-8 rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
                 <div className="px-3 py-2 bg-zinc-100/80 dark:bg-zinc-900/80 text-xs font-medium">conversion matrix</div>
@@ -1651,6 +2241,19 @@ function App() {
               </div>
             </div>
           </div>
+        )}
+
+        {page === "studio" && (
+          <Studio
+            ready={readyFiles}
+            toast={toast}
+            onUseClip={(a, b) => {
+              setTrimStart(a);
+              setTrimEnd(b);
+              setShowAdvanced(true);
+              setPage("save");
+            }}
+          />
         )}
 
         {page === "history" && (
@@ -1734,250 +2337,6 @@ function App() {
           </div>
         )}
 
-        {page === "settings" && (
-          <div className="max-w-3xl mx-auto py-10 px-6">
-            <h1 className="text-2xl font-semibold mb-8">settings</h1>
-            <div className="space-y-10">
-              <section>
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">appearance</h2>
-                <div className="space-y-4">
-                  <div>
-                    <p className="text-sm mb-2">theme</p>
-                    <Segment
-                      options={[
-                        { id: "auto", label: "auto" },
-                        { id: "light", label: "light" },
-                        { id: "dark", label: "dark" },
-                      ]}
-                      value={settings.theme}
-                      onChange={(v) => update("theme", v)}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm">clipboard auto-detect</p>
-                      <p className="text-xs text-zinc-500">prefill link field when a media url is copied</p>
-                    </div>
-                    <Toggle checked={settings.clipboardSniff} onChange={(v) => update("clipboardSniff", v)} />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm">automatic language</p>
-                      <p className="text-xs text-zinc-500">use browser language when available</p>
-                    </div>
-                    <Toggle checked={settings.languageAuto} onChange={(v) => update("languageAuto", v)} />
-                  </div>
-                </div>
-              </section>
-
-              <section>
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">accessibility</h2>
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm">reduce motion</p>
-                      <p className="text-xs text-zinc-500">disable animations when possible</p>
-                    </div>
-                    <Toggle checked={settings.reduceMotion} onChange={(v) => update("reduceMotion", v)} />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm">don't open the queue automatically</p>
-                      <p className="text-xs text-zinc-500">keep queue closed when new items arrive</p>
-                    </div>
-                    <Toggle checked={settings.dontOpenQueue} onChange={(v) => update("dontOpenQueue", v)} />
-                  </div>
-                </div>
-              </section>
-
-              <section>
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">video</h2>
-                <div className="space-y-4">
-                  <div>
-                    <p className="text-sm mb-2">preferred quality</p>
-                    <div className="flex flex-wrap gap-1">
-                      {(["8k", "4k", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p"] as Quality[]).map((q) => (
-                        <button
-                          key={q}
-                          onClick={() => update("videoQuality", q)}
-                          className={cn("px-2.5 py-1 rounded-md text-xs font-medium", settings.videoQuality === q ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "bg-zinc-100 dark:bg-zinc-800")}
-                        >
-                          {q}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <p className="text-sm mb-2">container</p>
-                    <Segment
-                      options={[
-                        { id: "auto", label: "auto" },
-                        { id: "mp4", label: "mp4" },
-                        { id: "webm", label: "webm" },
-                        { id: "mkv", label: "mkv" },
-                      ]}
-                      value={settings.youtubeContainer}
-                      onChange={(v) => update("youtubeContainer", v)}
-                    />
-                  </div>
-                </div>
-              </section>
-
-              <section>
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">audio</h2>
-                <div className="space-y-4">
-                  <div>
-                    <p className="text-sm mb-2">format</p>
-                    <Segment
-                      options={[
-                        { id: "best", label: "best" },
-                        { id: "mp3", label: "mp3" },
-                        { id: "ogg", label: "ogg" },
-                        { id: "wav", label: "wav" },
-                        { id: "opus", label: "opus" },
-                        { id: "flac", label: "flac" },
-                      ]}
-                      value={settings.audioFormat}
-                      onChange={(v) => update("audioFormat", v)}
-                    />
-                  </div>
-                  <div>
-                    <p className="text-sm mb-2">bitrate</p>
-                    <div className="flex flex-wrap gap-1">
-                      {(["320kb/s", "256kb/s", "128kb/s", "96kb/s", "64kb/s", "8kb/s"] as Bitrate[]).map((b) => (
-                        <button
-                          key={b}
-                          onClick={() => update("audioBitrate", b)}
-                          className={cn("px-2.5 py-1 rounded-md text-xs font-medium", settings.audioBitrate === b ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "bg-zinc-100 dark:bg-zinc-800")}
-                        >
-                          {b}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </section>
-
-              <section>
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">saving</h2>
-                <div className="space-y-4">
-                  <div>
-                    <p className="text-sm mb-2">when a file finishes</p>
-                    <Segment
-                      options={[
-                        { id: "download", label: "download it" },
-                        { id: "ask", label: "wait for me" },
-                      ]}
-                      value={settings.savingMethod === "download" ? "download" : "ask"}
-                      onChange={(v) => update("savingMethod", v)}
-                    />
-                    <p className="text-xs text-zinc-500 mt-2">
-                      {settings.savingMethod === "download"
-                        ? "finished files drop straight into your browser downloads at 100%."
-                        : "finished files wait in the queue until you press save."}
-                    </p>
-                  </div>
-                </div>
-              </section>
-
-              <section>
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">platform sign-in</h2>
-                <div className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/50 space-y-3">
-                  <div className="flex items-start justify-between gap-4">
-                    <div>
-                      <p className="text-sm flex items-center gap-2">
-                        cookies.txt
-                        <span
-                          className={cn(
-                            "px-1.5 py-0.5 rounded text-[10px] font-medium",
-                            health?.cookies
-                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                              : "bg-zinc-200 dark:bg-zinc-800 text-zinc-500"
-                          )}
-                        >
-                          {health?.cookies ? "loaded" : "not set"}
-                        </span>
-                      </p>
-                      <p className="text-xs text-zinc-500 mt-1 leading-relaxed">
-                        instagram, facebook, snapchat and private vimeo links only open for a signed-in session. export a
-                        netscape cookies.txt from a browser where you are logged in and drop it here. it stays on your own
-                        machine, next to the engine.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      onClick={() => cookieFileRef.current?.click()}
-                      className="px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-sm transition-colors"
-                    >
-                      {health?.cookies ? "replace file" : "load cookies.txt"}
-                    </button>
-                    {health?.cookies && (
-                      <button
-                        onClick={async () => {
-                          await clearCookies();
-                          setHealth(await checkHealth());
-                          toast("cookies removed");
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 text-sm hover:bg-red-500/20 transition-colors"
-                      >
-                        remove
-                      </button>
-                    )}
-                    <input
-                      ref={cookieFileRef}
-                      type="file"
-                      accept=".txt,text/plain"
-                      className="hidden"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        if (f) {
-                          const r = await uploadCookies(f);
-                          toast(r.ok ? "cookies loaded" : r.error || "could not read that file");
-                          setHealth(await checkHealth());
-                        }
-                        e.target.value = "";
-                      }}
-                    />
-                  </div>
-                </div>
-              </section>
-
-              <section>
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">advanced</h2>
-                <div className="space-y-4">
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => {
-                        const blob = new Blob([JSON.stringify(settings, null, 2)], { type: "application/json" });
-                        const a = document.createElement("a");
-                        a.href = URL.createObjectURL(blob);
-                        a.download = "slugfetch-settings.json";
-                        a.click();
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-sm"
-                    >
-                      export
-                    </button>
-                    <button
-                      onClick={() => setConfirmWipe("reset")}
-                      className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 text-sm hover:bg-red-500/20 transition-colors"
-                    >
-                      reset
-                    </button>
-                    <button
-                      onClick={() => setConfirmWipe("clear")}
-                      className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 text-sm hover:bg-red-500/20 transition-colors"
-                    >
-                      clear cache
-                    </button>
-                  </div>
-                </div>
-              </section>
-            </div>
-          </div>
-        )}
-
         {page === "donate" && (
           <div className="max-w-2xl mx-auto py-16 px-6">
             <div className="text-center mb-10">
@@ -2050,17 +2409,34 @@ function App() {
               </div>
             )}
 
-            {payments && !payments.configured && (
+            {!payments && (
               <div className="mb-6 px-4 py-3 rounded-xl border border-amber-400/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs leading-relaxed">
-                payments are not wired up yet. add <span className="font-mono">STRIPE_SECRET_KEY</span> to your{" "}
-                <span className="font-mono">.env</span> and restart the engine, then this form goes live.
+                the payment server is offline right now, so donations are paused. check back in a little while.
               </div>
             )}
 
-            {payments?.mode === "test" && (
+            {payments && !payments.configured && (
+              <div className="mb-6 px-4 py-3 rounded-xl border border-amber-400/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs leading-relaxed">
+                donations aren't switched on yet. check back soon.
+              </div>
+            )}
+
+            {payments?.mode === "test" && !isLocalHost() && (
+              <div className="mb-6 px-4 py-3 rounded-xl border border-amber-400/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs leading-relaxed">
+                donations aren't open yet, the payment system is still being set up. nothing can be charged right now.
+              </div>
+            )}
+
+            {payments?.mode === "test" && isLocalHost() && (
               <div className="mb-6 px-4 py-3 rounded-xl border border-sky-400/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-xs leading-relaxed">
-                stripe test mode. real cards are declined here on purpose. use{" "}
-                <span className="font-mono">4242 4242 4242 4242</span> with any future expiry and any cvc.
+                local test mode with a stripe test key. switch STRIPE_SECRET_KEY to your sk_live key to take real donations.
+              </div>
+            )}
+
+            {payments?.live && (
+              <div className="mb-6 flex items-center justify-center gap-2 text-[11px] text-emerald-600 dark:text-emerald-400">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                secure live checkout by stripe
               </div>
             )}
 
@@ -2161,7 +2537,7 @@ function App() {
 
                 <button
                   onClick={goToCheckout}
-                  disabled={!payments?.configured || resolvedDonation == null}
+                  disabled={!canDonate || resolvedDonation == null}
                   className={cn(
                     "w-full h-11 rounded-xl text-white font-medium inline-flex items-center justify-center gap-2",
                     "bg-emerald-500 hover:bg-emerald-600 active:scale-[0.99]",
@@ -2368,7 +2744,7 @@ function App() {
 
               <button
                 onClick={handleCheckout}
-                disabled={checkoutBusy || checkoutAmount == null || !payments?.configured}
+                disabled={checkoutBusy || checkoutAmount == null || !canDonate}
                 className={cn(
                   "w-full h-11 rounded-xl text-white font-medium inline-flex items-center justify-center gap-2",
                   "bg-emerald-500 hover:bg-emerald-600 active:scale-[0.99]",

@@ -1,5 +1,5 @@
 import { spawn, execFile } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, chmodSync, statSync, readdirSync, copyFileSync, unlinkSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, chmodSync, statSync, readdirSync, copyFileSync, unlinkSync, readFileSync } from "node:fs";
 import { rename, unlink, rm } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1162,4 +1162,168 @@ export async function probeReady() {
     ffmpeg = false;
   }
   return { ytdlp, ffmpeg, bin: YTDLP_PATH, ffmpegBin: ffmpeg ? FFMPEG_BIN : null };
+}
+
+function baseCookieArgs() {
+  if (hasCookieFile()) return ["--cookies", COOKIE_FILE];
+  try {
+    const cb = cookieBrowser();
+    if (cb) return ["--cookies-from-browser", cb];
+  } catch {}
+  return [];
+}
+
+function runCapture(bin, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      args,
+      { windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs },
+      (err, stdout, stderr) => {
+        if (err) {
+          const msg = String(stderr || err.message || "").split(/\r?\n/).filter(Boolean).pop() || "yt-dlp failed";
+          return reject(new Error(msg.replace(/^ERROR:\s*/, "")));
+        }
+        resolve(String(stdout));
+      }
+    );
+  });
+}
+
+export function probeMedia(input) {
+  return new Promise((resolve) => {
+    const bin = existsSync(FFPROBE_BIN) ? FFPROBE_BIN : "ffprobe";
+    execFile(
+      bin,
+      ["-v", "error", "-show_entries", "format=duration:stream=codec_type,height,r_frame_rate", "-of", "json", input],
+      { windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) return resolve({ height: null, fps: null, duration: null });
+        try {
+          const data = JSON.parse(stdout);
+          const video = (data.streams || []).find((s) => s.codec_type === "video");
+          let fps = null;
+          if (video?.r_frame_rate) {
+            const [n, d] = String(video.r_frame_rate).split("/").map(Number);
+            if (n > 0 && d > 0) fps = Math.round((n / d) * 100) / 100;
+          }
+          resolve({
+            height: Number(video?.height) || null,
+            fps,
+            duration: Number(data.format?.duration) || null,
+          });
+        } catch {
+          resolve({ height: null, fps: null, duration: null });
+        }
+      }
+    );
+  });
+}
+
+export async function fetchMediaInfo(url) {
+  const bin = await ensureYtDlp();
+  const out = await runCapture(
+    bin,
+    ["-J", "--no-playlist", "--no-warnings", "--skip-download", "--force-ipv4", ...baseCookieArgs(), "--", url],
+    45000
+  );
+  const data = JSON.parse(out);
+  const chapters = Array.isArray(data.chapters)
+    ? data.chapters
+        .map((c) => ({
+          title: String(c.title || "").slice(0, 120),
+          start: Number(c.start_time) || 0,
+          end: Number(c.end_time) || 0,
+        }))
+        .filter((c) => c.end > c.start)
+        .slice(0, 200)
+    : [];
+  const subs = Object.keys(data.subtitles || {});
+  const autos = Object.keys(data.automatic_captions || {});
+  return {
+    title: String(data.title || "").slice(0, 300),
+    uploader: String(data.uploader || data.channel || "").slice(0, 120),
+    duration: Number(data.duration) || 0,
+    thumbnail: typeof data.thumbnail === "string" ? data.thumbnail : "",
+    chapters,
+    subtitles: subs.slice(0, 60),
+    autoCaptions: autos.slice(0, 60),
+  };
+}
+
+export function vttToSrt(vtt) {
+  const blocks = vtt
+    .replace(/\r/g, "")
+    .split(/\n\n+/)
+    .filter((b) => /-->/.test(b));
+  return blocks
+    .map((b, i) => {
+      const lines = b.split("\n").filter((l) => !/^(WEBVTT|NOTE|STYLE|REGION)/.test(l));
+      const ti = lines.findIndex((l) => l.includes("-->"));
+      const time = lines[ti]
+        .replace(/\s+(align|position|line|size|region):\S+/g, "")
+        .replace(/(\d\d:\d\d)\.(\d\d\d)/g, "$1,$2")
+        .replace(/^(\d\d:\d\d,\d\d\d)/, "00:$1")
+        .replace(/--> (\d\d:\d\d,\d\d\d)$/, "--> 00:$1");
+      const text = lines.slice(ti + 1).join("\n").replace(/<[^>]+>/g, "").trim();
+      return `${i + 1}\n${time}\n${text}`;
+    })
+    .join("\n\n");
+}
+
+export function subtitlesToText(srt) {
+  const seen = new Set();
+  const out = [];
+  for (const block of srt.replace(/\r/g, "").split(/\n\n+/)) {
+    const lines = block.split("\n").filter((l) => l.trim() && !/^\d+$/.test(l.trim()) && !/-->/.test(l));
+    for (const raw of lines) {
+      const line = raw.replace(/<[^>]+>/g, "").replace(/\{\[^}]*\}/g, "").replace(/\s+/g, " ").trim();
+      if (!line || seen.has(line)) continue;
+      seen.add(line);
+      out.push(line);
+    }
+  }
+  return out.join("\n");
+}
+
+export async function fetchSubtitles(url, lang, format) {
+  const bin = await ensureYtDlp();
+  const prefix = `subs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const code = lang && lang !== "none" ? lang : "en";
+  const langs = `${code},${code}-orig`;
+  const args = [
+    "--skip-download",
+    "--no-playlist",
+    "--no-warnings",
+    "--force-ipv4",
+    "--write-subs",
+    "--write-auto-subs",
+    "--sub-langs",
+    langs,
+    "--sub-format",
+    "vtt/srt/best",
+    "-o",
+    join(TMP_DIR, `${prefix}.%(ext)s`),
+    ...baseCookieArgs(),
+    "--",
+    url,
+  ];
+  try {
+    await runCapture(bin, args, 60000);
+    const files = readdirSync(TMP_DIR).filter((n) => n.startsWith(prefix) && /\.(vtt|srt)$/i.test(n));
+    if (!files.length) throw new Error("no subtitles were found for that language");
+    const pick = files.find((n) => !/live_chat/i.test(n)) || files[0];
+    const raw = readFileSync(join(TMP_DIR, pick), "utf8");
+    const srt = /\.srt$/i.test(pick) ? raw : vttToSrt(raw);
+    if (format === "vtt") {
+      const vtt = /\.vtt$/i.test(pick)
+        ? raw
+        : `WEBVTT\n\n${srt.replace(/(\d\d:\d\d:\d\d),(\d\d\d)/g, "$1.$2")}`;
+      return { text: vtt, ext: "vtt", mime: "text/vtt; charset=utf-8" };
+    }
+    if (format === "txt") return { text: subtitlesToText(srt), ext: "txt", mime: "text/plain; charset=utf-8" };
+    return { text: srt, ext: "srt", mime: "application/x-subrip; charset=utf-8" };
+  } finally {
+    cleanupPrefix(prefix);
+  }
 }

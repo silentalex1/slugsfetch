@@ -1,10 +1,10 @@
-import { memo, useState, type ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { formatBytes, formatSpeed, formatEta, type ServerHealth } from "./api";
 import type { BgColors } from "./Background";
 
 export const cn = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ");
 
-export type QueueStatus = "queued" | "processing" | "paused" | "done" | "error" | "cancelled";
+export type QueueStatus = "queued" | "waiting" | "processing" | "paused" | "done" | "error" | "cancelled";
 
 export interface QueueItem {
   id: string;
@@ -31,6 +31,13 @@ export interface QueueItem {
   mode?: "auto" | "audio" | "mute";
   quality?: string;
   format?: string;
+  startTime?: string;
+  endTime?: string;
+  subtitles?: boolean;
+  subtitleLang?: string;
+  retries?: number;
+  height?: number | null;
+  fps?: number | null;
 }
 
 export interface QueueActions {
@@ -39,6 +46,7 @@ export interface QueueActions {
   resume: (id: string) => void;
   cancel: (id: string) => void;
   remove: (id: string) => void;
+  prioritize?: (id: string) => void;
   slowReverb?: (item: QueueItem, speed: number, reverb: number) => void;
 }
 
@@ -176,30 +184,145 @@ export const ConfirmDialog = memo(function ConfirmDialog({
   );
 });
 
-export const ServerBanner = memo(function ServerBanner({
+export const EngineStatus = memo(function EngineStatus({
   health,
   local,
+  waiting,
 }: {
   health: ServerHealth | null;
   local?: boolean;
+  waiting?: number;
 }) {
-  if (!health || health.ok) return null;
+  const state = !health ? "checking" : health.ok ? "online" : "offline";
   return (
-    <div className="mb-4 px-3.5 py-2.5 rounded-xl border border-amber-400/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs leading-relaxed">
-      {local ? (
-        <>
-          can't reach the slugfetch engine. start it with <span className="font-mono">npm run dev</span>, then this banner
-          goes away.
-        </>
-      ) : (
-        <>
-          the download engine is offline right now, so saving and converting are paused. browsing still works and nothing
-          you have saved is lost.
-        </>
+    <div
+      className={cn(
+        "mb-4 flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border text-xs leading-relaxed transition-colors duration-300",
+        state === "online" && "border-emerald-400/30 bg-emerald-500/[0.07] text-emerald-700 dark:text-emerald-300",
+        state === "offline" && "border-amber-400/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+        state === "checking" && "border-zinc-200 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/50 text-zinc-500"
       )}
+      role="status"
+    >
+      <span className="relative mt-1 flex w-2 h-2 shrink-0">
+        {state !== "checking" && (
+          <span className={cn("absolute inline-flex w-full h-full rounded-full opacity-60 animate-ping", state === "online" ? "bg-emerald-400" : "bg-amber-400")} />
+        )}
+        <span className={cn("relative inline-flex w-2 h-2 rounded-full", state === "online" ? "bg-emerald-500" : state === "offline" ? "bg-amber-500" : "bg-zinc-400")} />
+      </span>
+      <span>
+        {state === "checking" && "checking the download engine..."}
+        {state === "online" && "engine online · downloads start right away"}
+        {state === "offline" &&
+          (local ? (
+            <>
+              the engine isn't running. start it with <span className="font-mono">npm run dev</span>. links you add wait in your ready queue.
+            </>
+          ) : (
+            <>
+              engine offline · links you add are saved to your ready queue{waiting ? ` (${waiting} waiting)` : ""} and start on their own when it's back. converting and studio tools still work in your browser.
+            </>
+          ))}
+      </span>
     </div>
   );
 });
+
+export const ServerBanner = EngineStatus;
+
+export function Modal({
+  open,
+  onClose,
+  title,
+  children,
+  wide,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  children: ReactNode;
+  wide?: boolean;
+}) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [render, setRender] = useState(open);
+  const [shown, setShown] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setRender(true);
+      const id = requestAnimationFrame(() => setShown(true));
+      return () => cancelAnimationFrame(id);
+    }
+    setShown(false);
+    const t = setTimeout(() => setRender(false), 200);
+    return () => clearTimeout(t);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const prev = document.activeElement as HTMLElement | null;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const t = setTimeout(() => panelRef.current?.focus(), 30);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      document.body.style.overflow = overflow;
+      clearTimeout(t);
+      prev?.focus?.();
+    };
+  }, [open, onClose]);
+
+  if (!render) return null;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className={cn(
+        "fixed inset-0 z-[65] flex items-end sm:items-center justify-center sm:p-6 transition-colors duration-200",
+        shown ? "bg-zinc-950/55 backdrop-blur-sm" : "bg-zinc-950/0"
+      )}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        className={cn(
+          "relative w-full flex flex-col max-h-[92vh] sm:max-h-[86vh] rounded-t-3xl sm:rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-xl shadow-2xl outline-none transition-all duration-200 ease-out",
+          wide ? "sm:max-w-4xl" : "sm:max-w-2xl",
+          shown ? "opacity-100 translate-y-0 sm:scale-100" : "opacity-0 translate-y-6 sm:translate-y-2 sm:scale-[0.98]"
+        )}
+      >
+        <div className="flex items-center justify-between gap-4 px-5 sm:px-6 h-16 border-b border-zinc-200 dark:border-zinc-800 shrink-0">
+          <h2 className="text-lg font-semibold">{title}</h2>
+          <div className="flex items-center gap-2">
+            <kbd className="hidden sm:inline-flex items-center h-6 px-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-[10px] text-zinc-500 font-sans">esc</kbd>
+            <button
+              onClick={onClose}
+              aria-label="close"
+              className="w-9 h-9 grid place-items-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 active:scale-95 transition-all"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div className="flex-1 min-h-0 overflow-hidden">{children}</div>
+      </div>
+    </div>
+  );
+}
 
 export const QueueCard = memo(function QueueCard({
   item,
@@ -211,6 +334,7 @@ export const QueueCard = memo(function QueueCard({
   premium?: boolean;
 }) {
   const busy = item.status === "processing" || item.status === "queued";
+  const waiting = item.status === "waiting";
   const pct = Math.max(item.status === "queued" ? 0 : 2, Math.min(100, item.progress));
   const [reverbOpen, setReverbOpen] = useState(false);
   const [reverbSpeed, setReverbSpeed] = useState(0.8);
@@ -246,10 +370,11 @@ export const QueueCard = memo(function QueueCard({
             item.status === "done" && "text-emerald-600 dark:text-emerald-400",
             item.status === "error" && "text-red-500",
             item.status === "cancelled" && "text-zinc-400",
-            item.status === "paused" && "text-amber-500",
+            (item.status === "paused" || waiting) && "text-amber-500",
             busy && "text-zinc-500"
           )}
         >
+          {waiting && <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />}
           {item.status === "processing" && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />}
           {item.statusText || item.status}
         </span>
@@ -265,7 +390,7 @@ export const QueueCard = memo(function QueueCard({
               ? "bg-red-500"
               : item.status === "done"
                 ? "bg-emerald-500"
-                : item.status === "paused"
+                : item.status === "paused" || waiting
                   ? "bg-amber-400"
                   : "bg-gradient-to-r from-emerald-400 to-emerald-500"
           )}
@@ -324,6 +449,16 @@ export const QueueCard = memo(function QueueCard({
             </button>
             {item.saved && <span className="text-[10px] text-emerald-600 dark:text-emerald-400">sent to your downloads</span>}
           </>
+        )}
+        {(item.status === "queued" || waiting) && actions.prioritize && (
+          <button onClick={() => actions.prioritize?.(item.id)} className="text-xs text-sky-600 dark:text-sky-400 hover:underline">
+            move to front
+          </button>
+        )}
+        {waiting && (
+          <button onClick={() => actions.cancel(item.id)} className="text-xs text-zinc-400 hover:text-red-500 transition-colors">
+            cancel
+          </button>
         )}
         {busy && (
           <>
@@ -423,17 +558,23 @@ export const QueuePanel = memo(function QueuePanel({
   queue,
   actions,
   onClearDone,
+  onPauseAll,
+  onResumeAll,
   title = "processing queue",
   premium,
 }: {
   queue: QueueItem[];
   actions: QueueActions;
   onClearDone: () => void;
+  onPauseAll?: () => void;
+  onResumeAll?: () => void;
   title?: string;
   premium?: boolean;
 }) {
   if (queue.length === 0) return null;
   const active = queue.filter((i) => i.status === "processing" || i.status === "queued").length;
+  const waiting = queue.filter((i) => i.status === "waiting").length;
+  const paused = queue.filter((i) => i.status === "paused").length;
 
   return (
     <div id="queue-section" className="mt-8">
@@ -444,11 +585,25 @@ export const QueuePanel = memo(function QueuePanel({
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 5v6l2 3" />
           </svg>
           {title}
-          <span className="text-xs text-zinc-400 font-normal">{active} active</span>
+          <span className="text-xs text-zinc-400 font-normal">
+            {active} active{waiting ? ` · ${waiting} waiting` : ""}
+          </span>
         </div>
-        <button onClick={onClearDone} className="text-xs text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors">
-          clear done
-        </button>
+        <div className="flex items-center gap-3">
+          {onPauseAll && active > 0 && (
+            <button onClick={onPauseAll} className="text-xs text-amber-600 dark:text-amber-400 hover:underline">
+              pause all
+            </button>
+          )}
+          {onResumeAll && paused > 0 && (
+            <button onClick={onResumeAll} className="text-xs text-emerald-600 dark:text-emerald-400 hover:underline">
+              resume all
+            </button>
+          )}
+          <button onClick={onClearDone} className="text-xs text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors">
+            clear done
+          </button>
+        </div>
       </div>
       <div className="space-y-2">
         {queue.map((item) => (
@@ -510,6 +665,11 @@ const NAV_ICONS: Record<string, ReactNode> = {
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
     </svg>
   ),
+  studio: (
+    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19V6l12-3v13M9 19a3 3 0 11-6 0 3 3 0 016 0zm12-3a3 3 0 11-6 0 3 3 0 016 0zM9 10l12-3" />
+    </svg>
+  ),
   history: (
     <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
@@ -553,6 +713,7 @@ export const SideNav = memo(function SideNav({
   const top = [
     ["save", "save"],
     ["remux", "remux"],
+    ["studio", "studio"],
     ["history", "history"],
   ];
   const bottom = [
@@ -669,6 +830,7 @@ export function MobileNav({
   const items: [string, string][] = [
     ["save", "save"],
     ["remux", "remux"],
+    ["studio", "studio"],
     ["history", "history"],
     ["settings", "settings"],
     ["donate", "donation"],

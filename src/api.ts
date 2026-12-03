@@ -26,6 +26,8 @@ export interface DownloadResult {
   filename?: string;
   error?: string;
   size?: number;
+  height?: number | null;
+  fps?: number | null;
 }
 
 export interface ProgressInfo {
@@ -236,6 +238,8 @@ async function pollJob(
         fileUrl: fileUrlFor(jobId),
         filename: (job.filename as string) || undefined,
         size,
+        height: typeof job.height === "number" ? job.height : null,
+        fps: typeof job.fps === "number" ? job.fps : null,
       };
     }
     if (status === "error") {
@@ -634,4 +638,64 @@ export async function pollSlowReverb(
   signal: AbortSignal
 ): Promise<DownloadResult> {
   return pollJob(jobId, onProgress, signal);
+}
+
+export function isEngineOfflineError(msg?: string): boolean {
+  return /cannot reach the slugfetch|engine is (offline|unreachable|starting)|lost connection to the server|lost track of this job|HTTP 5dd|failed to fetch|networkerror/i.test(msg || "");
+}
+
+export function isTransientError(msg?: string): boolean {
+  return /rate limiting|try again|HTTP Error 5|timed out|timeout|temporarily/i.test(msg || "");
+}
+
+export function namedFileUrl(fileUrl: string, name: string): string {
+  if (!name || fileUrl.startsWith("blob:")) return fileUrl;
+  const sep = fileUrl.includes("?") ? "&" : "?";
+  return `${fileUrl}${sep}name=${encodeURIComponent(name)}`;
+}
+
+export interface MediaInfo {
+  title: string;
+  uploader: string;
+  duration: number;
+  thumbnail: string;
+  chapters: { title: string; start: number; end: number }[];
+  subtitles: string[];
+  autoCaptions: string[];
+}
+
+export async function fetchMediaInfo(url: string, signal?: AbortSignal): Promise<MediaInfo | { error: string }> {
+  try {
+    const res = await requestApi(`/info?url=${encodeURIComponent(url)}`, { signal });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) return { error: data.error || `could not read that link (HTTP ${res.status})` };
+    return data as MediaInfo;
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") return { error: "cancelled" };
+    return { error: e instanceof Error ? e.message : "could not reach the engine" };
+  }
+}
+
+export function subtitlesUrl(url: string, lang: string, format: "srt" | "vtt" | "txt", name: string): string {
+  const params = new URLSearchParams({ url, lang: lang && lang !== "none" ? lang : "en", format, name });
+  return `${resolvedBase || apiBase()}/subs?${params.toString()}`;
+}
+
+export function parseTimestamp(v: string): number | null {
+  const t = v.trim();
+  if (!t) return null;
+  if (/^d+(.d+)?$/.test(t)) return Number(t);
+  const parts = t.split(":").map((p) => p.trim());
+  if (parts.length > 3 || parts.some((p) => !/^d+(.d+)?$/.test(p))) return null;
+  return parts.reduce((acc, p) => acc * 60 + Number(p), 0);
+}
+
+export function formatTimestamp(sec: number): string {
+  const s = Math.max(0, sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = Math.floor(s % 60);
+  const mm = String(m).padStart(h ? 2 : 1, "0");
+  const ss = String(r).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
