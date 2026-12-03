@@ -38,6 +38,7 @@ export interface QueueItem {
   retries?: number;
   height?: number | null;
   fps?: number | null;
+  customName?: string;
 }
 
 export interface QueueActions {
@@ -47,6 +48,8 @@ export interface QueueActions {
   cancel: (id: string) => void;
   remove: (id: string) => void;
   prioritize?: (id: string) => void;
+  rename?: (id: string, name: string) => void;
+  studio?: (item: QueueItem) => void;
   slowReverb?: (item: QueueItem, speed: number, reverb: number) => void;
 }
 
@@ -109,15 +112,34 @@ export function Segment<T extends string>({
   );
 }
 
-export const Toasts = memo(function Toasts({ items }: { items: { id: string; text: string }[] }) {
+export interface ToastItem {
+  id: string;
+  text: string;
+  action?: { label: string; run: () => void };
+}
+
+export const Toasts = memo(function Toasts({ items, onDismiss }: { items: ToastItem[]; onDismiss?: (id: string) => void }) {
   return (
-    <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] flex flex-col items-center gap-2 pointer-events-none">
+    <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-[60] flex flex-col items-center gap-2 pointer-events-none w-max max-w-[92vw]">
       {items.map((t) => (
         <div
           key={t.id}
-          className="px-4 py-2 rounded-full bg-zinc-900/95 dark:bg-white/95 text-white dark:text-zinc-900 text-xs font-medium shadow-lg backdrop-blur max-w-[90vw] truncate animate-toastIn"
+          className="flex items-center gap-3 pl-4 pr-1.5 py-1.5 rounded-full bg-zinc-900/95 dark:bg-white/95 text-white dark:text-zinc-900 text-xs font-medium shadow-lg backdrop-blur max-w-full animate-toastIn pointer-events-auto"
         >
-          {t.text}
+          <span className="truncate py-0.5">{t.text}</span>
+          {t.action ? (
+            <button
+              onClick={() => {
+                t.action?.run();
+                onDismiss?.(t.id);
+              }}
+              className="shrink-0 px-3 py-1 rounded-full bg-emerald-500 text-white text-[11px] font-semibold hover:bg-emerald-600 transition-colors"
+            >
+              {t.action.label}
+            </button>
+          ) : (
+            <span className="w-2" />
+          )}
         </div>
       ))}
     </div>
@@ -193,12 +215,12 @@ export const EngineStatus = memo(function EngineStatus({
   local?: boolean;
   waiting?: number;
 }) {
-  const state = !health ? "checking" : health.ok ? "online" : "offline";
+  const state = !health ? "checking" : health.ok ? (health.serverless ? "serverless" : "online") : "offline";
   return (
     <div
       className={cn(
         "mb-4 flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border text-xs leading-relaxed transition-colors duration-300",
-        state === "online" && "border-emerald-400/30 bg-emerald-500/[0.07] text-emerald-700 dark:text-emerald-300",
+        (state === "online" || state === "serverless") && "border-emerald-400/30 bg-emerald-500/[0.07] text-emerald-700 dark:text-emerald-300",
         state === "offline" && "border-amber-400/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
         state === "checking" && "border-zinc-200 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/50 text-zinc-500"
       )}
@@ -206,13 +228,14 @@ export const EngineStatus = memo(function EngineStatus({
     >
       <span className="relative mt-1 flex w-2 h-2 shrink-0">
         {state !== "checking" && (
-          <span className={cn("absolute inline-flex w-full h-full rounded-full opacity-60 animate-ping", state === "online" ? "bg-emerald-400" : "bg-amber-400")} />
+          <span className={cn("absolute inline-flex w-full h-full rounded-full opacity-60 animate-ping", state === "offline" ? "bg-amber-400" : "bg-emerald-400")} />
         )}
-        <span className={cn("relative inline-flex w-2 h-2 rounded-full", state === "online" ? "bg-emerald-500" : state === "offline" ? "bg-amber-500" : "bg-zinc-400")} />
+        <span className={cn("relative inline-flex w-2 h-2 rounded-full", state === "offline" ? "bg-amber-500" : state === "checking" ? "bg-zinc-400" : "bg-emerald-500")} />
       </span>
       <span>
         {state === "checking" && "checking the download engine..."}
         {state === "online" && "engine online · downloads start right away"}
+        {state === "serverless" && "serverless engine online · youtube downloads run without a server, other sites need the full engine"}
         {state === "offline" &&
           (local ? (
             <>
@@ -298,19 +321,19 @@ export function Modal({
         ref={panelRef}
         tabIndex={-1}
         className={cn(
-          "relative w-full flex flex-col max-h-[92vh] sm:max-h-[86vh] rounded-t-3xl sm:rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-xl shadow-2xl outline-none transition-all duration-200 ease-out",
+          "relative w-full flex flex-col max-h-[92vh] sm:max-h-[86vh] rounded-t-3xl sm:rounded-3xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#111413] shadow-2xl outline-none transition-all duration-200 ease-out",
           wide ? "sm:max-w-4xl" : "sm:max-w-2xl",
           shown ? "opacity-100 translate-y-0 sm:scale-100" : "opacity-0 translate-y-6 sm:translate-y-2 sm:scale-[0.98]"
         )}
       >
-        <div className="flex items-center justify-between gap-4 px-5 sm:px-6 h-16 border-b border-zinc-200 dark:border-zinc-800 shrink-0">
+        <div className="flex items-center justify-between gap-4 px-5 sm:px-6 h-16 border-b border-zinc-200 dark:border-white/[0.08] shrink-0">
           <h2 className="text-lg font-semibold">{title}</h2>
           <div className="flex items-center gap-2">
-            <kbd className="hidden sm:inline-flex items-center h-6 px-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-[10px] text-zinc-500 font-sans">esc</kbd>
+            <kbd className="hidden sm:inline-flex items-center h-6 px-1.5 rounded-md border border-zinc-200 dark:border-white/10 text-[10px] text-zinc-500 font-sans">esc</kbd>
             <button
               onClick={onClose}
               aria-label="close"
-              className="w-9 h-9 grid place-items-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 active:scale-95 transition-all"
+              className="w-9 h-9 grid place-items-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-white/[0.06] active:scale-95 transition-all"
             >
               <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
@@ -337,6 +360,18 @@ export const QueueCard = memo(function QueueCard({
   const waiting = item.status === "waiting";
   const pct = Math.max(item.status === "queued" ? 0 : 2, Math.min(100, item.progress));
   const [reverbOpen, setReverbOpen] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const shownName = item.status === "done" ? item.filename || item.name : item.customName || item.filename || item.name;
+  const [draft, setDraft] = useState("");
+  const startRename = () => {
+    setDraft(shownName.replace(/\.[a-z0-9]{2,5}$/i, ""));
+    setRenaming(true);
+  };
+  const commitRename = () => {
+    const v = draft.trim();
+    if (v && actions.rename) actions.rename(item.id, v);
+    setRenaming(false);
+  };
   const [reverbSpeed, setReverbSpeed] = useState(0.8);
   const [reverbAmount, setReverbAmount] = useState(0.35);
   const isAudio =
@@ -360,9 +395,36 @@ export const QueueCard = memo(function QueueCard({
           <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-500 capitalize shrink-0">
             {item.platform}
           </span>
-          <span className="truncate" title={item.filename || item.name}>
-            {item.filename || item.name}
-          </span>
+          {renaming ? (
+            <form
+              className="flex items-center gap-1.5 min-w-0 flex-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitRename();
+              }}
+            >
+              <input
+                autoFocus
+                value={draft}
+                onChange={(e) => setDraft(e.target.value.slice(0, 150))}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setRenaming(false);
+                  }
+                }}
+                aria-label="new name"
+                className="min-w-0 flex-1 h-7 px-2 rounded-lg text-sm bg-white dark:bg-[#0c0f0e] border border-emerald-500 outline-none focus:ring-4 focus:ring-emerald-500/15"
+              />
+              <button type="submit" className="shrink-0 h-7 px-2.5 rounded-lg bg-emerald-500 text-white text-xs font-medium">
+                save
+              </button>
+            </form>
+          ) : (
+            <span className="truncate" title={shownName}>
+              {shownName}
+            </span>
+          )}
         </div>
         <span
           className={cn(
@@ -422,6 +484,17 @@ export const QueueCard = memo(function QueueCard({
             >
               {item.saved ? "save again" : "save"}
             </button>
+            {actions.studio && (
+              <button
+                onClick={() => actions.studio?.(item)}
+                className="px-3 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300 transition-colors"
+              >
+                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19V6l12-3v13M9 19a3 3 0 11-6 0 3 3 0 016 0zm12-3a3 3 0 11-6 0 3 3 0 016 0z" />
+                </svg>
+                open in studio
+              </button>
+            )}
             {isAudio && actions.slowReverb && (
               <button
                 onClick={() => setReverbOpen((v) => !v)}
@@ -449,6 +522,11 @@ export const QueueCard = memo(function QueueCard({
             </button>
             {item.saved && <span className="text-[10px] text-emerald-600 dark:text-emerald-400">sent to your downloads</span>}
           </>
+        )}
+        {actions.rename && !renaming && item.status !== "processing" && item.status !== "cancelled" && item.status !== "error" && (
+          <button onClick={startRename} className="text-xs text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:underline">
+            rename
+          </button>
         )}
         {(item.status === "queued" || waiting) && actions.prioritize && (
           <button onClick={() => actions.prioritize?.(item.id)} className="text-xs text-sky-600 dark:text-sky-400 hover:underline">

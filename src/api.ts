@@ -1,3 +1,5 @@
+import { runServerless, type ServerlessPlan } from "./local/serverless";
+
 export type DownloadMode = "auto" | "audio" | "mute";
 
 export interface DownloadRequest {
@@ -88,26 +90,36 @@ function sleep(ms: number, signal?: AbortSignal) {
 }
 
 let resolvedBase: string | null = null;
+let fallbackDeadUntil = 0;
 
 async function requestApi(endpoint: string, options: RequestInit = {}): Promise<Response> {
   const base = resolvedBase || apiBase();
+  let lastStatus = 0;
   try {
     const res = await fetch(`${base}${endpoint}`, options);
     if (res.ok || (res.status >= 400 && res.status < 500)) {
       resolvedBase = base;
       return res;
     }
+    lastStatus = res.status;
+    const type = res.headers.get("Content-Type") || "";
+    if (type.includes("application/json") && res.status === 503) return res;
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
   }
 
-  if (!base.startsWith("http") && isLocalHost()) {
+  if (!base.startsWith("http") && isLocalHost() && Date.now() > fallbackDeadUntil) {
     const fallback = "http://127.0.0.1:8787/api";
-    const res = await fetch(`${fallback}${endpoint}`, options);
-    if (res.ok) resolvedBase = fallback;
-    return res;
+    try {
+      const res = await fetch(`${fallback}${endpoint}`, options);
+      if (res.ok) resolvedBase = fallback;
+      return res;
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") throw e;
+      fallbackDeadUntil = Date.now() + 60000;
+    }
   }
-  throw new Error("cannot reach the slugfetch engine");
+  throw new Error(lastStatus ? `the engine answered with HTTP ${lastStatus}` : "cannot reach the slugfetch engine");
 }
 
 export function fileUrlFor(jobId: string): string {
@@ -313,6 +325,30 @@ export async function downloadMedia(
       return { ok: false, status: "error", error: jobData.error || "could not start this download" };
     }
 
+    if (jobData.serverless) {
+      const out = await runServerless(jobData.serverless as ServerlessPlan, {
+        base: resolvedBase || apiBase(),
+        mode: req.mode,
+        format: req.format,
+        bitrate: req.bitrate,
+        mobile: req.mobile,
+        startTime: req.startTime,
+        endTime: req.endTime,
+        signal,
+        onProgress,
+      });
+      onProgress({ pct: 100, status: "done", loaded: out.blob.size, total: out.blob.size, speed: 0, eta: 0 });
+      return {
+        ok: true,
+        status: "done",
+        fileUrl: URL.createObjectURL(out.blob),
+        filename: out.filename,
+        size: out.blob.size,
+        height: out.height,
+        fps: out.fps,
+      };
+    }
+
     return await pollJob(jobData.id, onProgress, signal);
   } catch (e: unknown) {
     if (e instanceof DOMException && e.name === "AbortError") {
@@ -336,6 +372,7 @@ export function saveToDisk(fileUrl: string, filename?: string) {
 
 export interface ServerHealth {
   ok: boolean;
+  serverless?: boolean;
   ytdlp?: boolean;
   ffmpeg?: boolean;
   cookies?: boolean;
@@ -351,6 +388,7 @@ export async function checkHealth(): Promise<ServerHealth> {
     const data = await res.json();
     return {
       ok: !!data.ok,
+      serverless: !!data.serverless,
       ytdlp: data.ytdlp,
       ffmpeg: data.ffmpeg,
       cookies: data.cookies,

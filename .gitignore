@@ -12,3 +12,5 @@ server/accounts.json
 tsconfig.tsbuildinfo
 sdk/
 ai/*.log
+
+.wrangler/

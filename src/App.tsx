@@ -14,10 +14,12 @@ import {
   BgCustomizer,
   type QueueItem,
   type QueueActions,
+  type ToastItem,
 } from "./ui";
 import SlugLogo from "./SlugLogo";
 import ClipTools from "./ClipTools";
-import Studio, { type ReadyFile } from "./Studio";
+import Studio, { type LibraryItem, type IncomingTrack } from "./Studio";
+import { clearScratch, storageUsage } from "./local/scratch";
 import { convertLocally } from "./local/ffmpeg";
 import { applyTemplate, titleFromServerName, extOf, DEFAULT_TEMPLATE, TEMPLATE_TOKENS } from "./local/naming";
 import { SlugsAiLauncher, SlugsAiWidget } from "./SlugsAI";
@@ -67,17 +69,28 @@ interface HistoryItem {
 }
 
 type Page = "save" | "remux" | "studio" | "settings" | "donate" | "checkout" | "updates" | "about" | "history";
-type SettingsSection = "appearance" | "video" | "audio" | "saving" | "names" | "processing" | "signin" | "advanced";
+type SettingsSection = "general" | "accessibility" | "video" | "audio" | "downloads" | "names" | "processing" | "studio" | "signin" | "advanced";
 
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
-  { id: "appearance", label: "appearance" },
+  { id: "general", label: "general" },
+  { id: "accessibility", label: "accessibility" },
   { id: "video", label: "video" },
   { id: "audio", label: "audio" },
-  { id: "saving", label: "saving" },
+  { id: "downloads", label: "downloads" },
   { id: "names", label: "file names" },
   { id: "processing", label: "processing" },
+  { id: "studio", label: "studio" },
   { id: "signin", label: "platform sign-in" },
   { id: "advanced", label: "advanced" },
+];
+
+const QUALITY_PICKS: { id: Quality; label: string }[] = [
+  { id: "8k", label: "best" },
+  { id: "4k", label: "4k" },
+  { id: "1080p", label: "1080p" },
+  { id: "720p", label: "720p" },
+  { id: "480p", label: "480p" },
+  { id: "360p", label: "data saver" },
 ];
 
 const READY_KEY = "slugfetch-ready-queue";
@@ -120,6 +133,8 @@ interface Settings {
   enableDebug: boolean;
   clipboardSniff: boolean;
   filenameTemplate: string;
+  studioSampleRate: number;
+  studioRestore: boolean;
   settingsVersion: number;
 }
 
@@ -154,6 +169,8 @@ const defaultSettings: Settings = {
   enableDebug: false,
   clipboardSniff: true,
   filenameTemplate: DEFAULT_TEMPLATE,
+  studioSampleRate: 44100,
+  studioRestore: true,
   settingsVersion: SETTINGS_VERSION,
 };
 
@@ -307,8 +324,13 @@ function App() {
   const [wantSubs, setWantSubs] = useState(false);
   const [queue, setQueue] = useState<QueueItem[]>(loadReadyQueue);
   const [settingsOpen, setSettingsOpen] = useState(() => window.location.pathname.startsWith("/settings"));
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
+  const [studioIncoming, setStudioIncoming] = useState<IncomingTrack | null>(null);
+  const [studioUsage, setStudioUsage] = useState<number | null>(null);
+  const [renamingHistory, setRenamingHistory] = useState<string | null>(null);
+  const [historyDraft, setHistoryDraft] = useState("");
   const settingsScrollRef = useRef<HTMLDivElement>(null);
+  const spyLockRef = useRef(0);
   const [history, setHistory] = useState<HistoryItem[]>(loadHistory);
   const [files, setFiles] = useState<File[]>([]);
   const [remuxTarget, setRemuxTarget] = useState("mp4");
@@ -327,7 +349,7 @@ function App() {
     }
   });
   const [showBgPanel, setShowBgPanel] = useState(false);
-  const [toasts, setToasts] = useState<{ id: string; text: string }[]>([]);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [health, setHealth] = useState<ServerHealth | null>(null);
   const [payments, setPayments] = useState<PaymentsConfig | null>(null);
   const [donateAmount, setDonateAmount] = useState(1000);
@@ -370,8 +392,9 @@ function App() {
     path === "/checkout" ? "checkout" :
     "save";
 
-  const openSettings = useCallback((section: SettingsSection = "appearance") => {
+  const openSettings = useCallback((section: SettingsSection = "general") => {
     setSettingsSection(section);
+    spyLockRef.current = Date.now() + 900;
     setSettingsOpen(true);
     setTimeout(() => {
       document.getElementById(`settings-${section}`)?.scrollIntoView({ block: "start" });
@@ -403,6 +426,12 @@ function App() {
   };
 
   useTheme(settings.theme);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle("reduce-motion", settings.reduceMotion);
+    root.classList.toggle("reduce-transparency", settings.reduceTransparency);
+  }, [settings.reduceMotion, settings.reduceTransparency]);
 
   useEffect(() => {
     localStorage.setItem("slugfetch-settings", JSON.stringify(settings));
@@ -495,13 +524,16 @@ function App() {
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     setSettings((s) => ({ ...s, [key]: value }));
 
-  const toast = useCallback((text: string) => {
+  const toast = useCallback((text: string, action?: ToastItem["action"]) => {
     const id = crypto.randomUUID();
-    setToasts((t) => [...t.slice(-2), { id, text }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
+    setToasts((t) => [...t.slice(-2), { id, text, action }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), action ? 7000 : 4000);
   }, []);
 
+  const dismissToast = useCallback((id: string) => setToasts((t) => t.filter((x) => x.id !== id)), []);
+
   const hasWaiting = queue.some((i) => i.status === "waiting");
+  const engineDownNow = health ? !health.ok : false;
 
   useEffect(() => {
     let alive = true;
@@ -510,12 +542,13 @@ function App() {
       if (alive) setHealth(h);
     };
     void ping();
-    const t = setInterval(ping, hasWaiting ? 8000 : 20000);
+    const every = engineDownNow ? (hasWaiting ? 15000 : 30000) : hasWaiting ? 8000 : 20000;
+    const t = setInterval(ping, every);
     return () => {
       alive = false;
       clearInterval(t);
     };
-  }, [hasWaiting]);
+  }, [hasWaiting, engineDownNow]);
 
   useEffect(() => {
     if (!health?.ok) return;
@@ -541,7 +574,7 @@ function App() {
     setHistory((h) => {
       const entry: HistoryItem = {
         id: crypto.randomUUID(),
-        name: item.name,
+        name: item.filename ? item.filename.replace(/\.[a-z0-9]{2,5}$/i, "") : item.name,
         url: item.url,
         platform: item.platform,
         filename: item.filename || item.name,
@@ -557,6 +590,8 @@ function App() {
     (item: QueueItem, serverName: string | undefined, height?: number | null, fps?: number | null) => {
       const raw = serverName || item.localName || item.name;
       const ext = extOf(raw) || (item.mode === "audio" ? item.format || "mp3" : "mp4");
+      const custom = (item.customName || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim();
+      if (custom) return { base: custom.slice(0, 150), full: `${custom.slice(0, 150)}.${ext}` };
       const base = applyTemplate(settings.filenameTemplate, {
         title: item.isLocal ? titleFromServerName(item.name) : titleFromServerName(raw),
         platform: item.platform,
@@ -567,6 +602,33 @@ function App() {
       return { base, full: `${base}.${ext}` };
     },
     [settings.filenameTemplate]
+  );
+
+  const openInStudio = useCallback(
+    (blob: Blob, name: string) => {
+      setStudioIncoming({ key: crypto.randomUUID(), blob, name });
+      navigate("/studio");
+    },
+    [navigate]
+  );
+
+  const clearIncoming = useCallback(() => setStudioIncoming(null), []);
+
+  const openItemInStudio = useCallback(
+    async (fileUrl: string | undefined, name: string) => {
+      if (!fileUrl) {
+        toast("that file is no longer available, run it again");
+        return;
+      }
+      try {
+        const res = await fetch(fileUrl);
+        if (!res.ok) throw new Error();
+        openInStudio(await res.blob(), name);
+      } catch {
+        toast("that file is no longer available, run it again");
+      }
+    },
+    [openInStudio, toast]
   );
 
   const processQueue = useCallback(async () => {
@@ -626,7 +688,7 @@ function App() {
             pushHistory({ ...next, ...done } as QueueItem);
             if (autoSave) {
               saveToDisk(blobUrl, named.full);
-              toast(`saved ${named.full}`);
+              toast(`saved ${named.full}`, { label: "open in studio", run: () => void openItemInStudio(blobUrl, named.full) });
             }
             continue;
           }
@@ -695,7 +757,7 @@ function App() {
             pushHistory({ ...next, ...done } as QueueItem);
             if (autoSave && fileUrl) {
               saveToDisk(fileUrl, named.full);
-              toast(`saved ${named.full}`);
+              toast(`saved ${named.full}`, { label: "open in studio", run: () => void openItemInStudio(fileUrl, named.full) });
             }
           } else if (result.status === "cancelled") {
             patchQueue(next.id, {
@@ -758,6 +820,7 @@ function App() {
     settings.localProcessing,
     mobileAudio,
     finalName,
+    openItemInStudio,
     patchQueue,
     pushHistory,
     toast,
@@ -885,6 +948,27 @@ function App() {
       return next;
     });
   }, []);
+
+  const renameItem = useCallback(
+    (id: string, raw: string) => {
+      const name = raw.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 150);
+      if (!name) return;
+      const item = queueRef.current.find((i) => i.id === id);
+      if (!item) return;
+      if (item.status !== "done") {
+        patchQueue(id, { customName: name });
+        toast(`it'll save as ${name}`);
+        return;
+      }
+      const ext = extOf(item.filename || "") || (item.mode === "audio" ? item.format || "mp3" : "mp4");
+      const full = `${name}.${ext}`;
+      const base = item.fileUrl ? item.fileUrl.replace(/[?&]name=[^&]*/, "").replace(/\?$/, "") : undefined;
+      patchQueue(id, { customName: name, filename: full, fileUrl: base ? namedFileUrl(base, name) : item.fileUrl, saved: false, statusText: "ready" });
+      setHistory((h) => h.map((x) => (x.url && x.url === item.url) || x.filename === item.filename ? { ...x, name, filename: full } : x));
+      toast(`renamed to ${full} · press save to download it`);
+    },
+    [patchQueue, toast]
+  );
 
   const removeItem = useCallback((id: string) => {
     pauseRef.current.delete(id);
@@ -1307,18 +1391,57 @@ function App() {
       cancel: cancelItem,
       remove: removeItem,
       prioritize: prioritizeItem,
+      rename: renameItem,
+      studio: (item) => void openItemInStudio(item.fileUrl, item.filename || item.name),
       slowReverb: (item, speed, reverb) => void slowReverbItem(item, speed, reverb),
     }),
-    [saveItem, pauseItem, resumeItem, cancelItem, removeItem, prioritizeItem, slowReverbItem]
+    [saveItem, pauseItem, resumeItem, cancelItem, removeItem, prioritizeItem, renameItem, openItemInStudio, slowReverbItem]
   );
 
-  const readyFiles = useMemo<ReadyFile[]>(
-    () =>
-      queue
-        .filter((i) => i.status === "done" && i.fileUrl)
-        .map((i) => ({ id: i.id, name: i.filename || i.name, url: i.fileUrl as string })),
-    [queue]
-  );
+  const fetchHistoryAudio = useCallback(async (h: HistoryItem): Promise<Blob> => {
+    const ctrl = new AbortController();
+    const r = await downloadMedia(
+      { url: h.url, mode: "audio", format: "m4a", bitrate: "256" },
+      () => undefined,
+      ctrl.signal
+    );
+    if (!r.ok || !r.fileUrl) throw new Error(r.error || "could not fetch that track again");
+    const res = await fetch(r.fileUrl);
+    if (!res.ok) throw new Error("could not fetch that track again");
+    return await res.blob();
+  }, []);
+
+  const library = useMemo<LibraryItem[]>(() => {
+    const session: LibraryItem[] = queue
+      .filter((i) => i.status === "done" && i.fileUrl)
+      .map((i) => ({
+        id: `q-${i.id}`,
+        name: i.filename || i.name,
+        group: "session",
+        detail: i.total ? formatBytes(i.total) : "ready",
+        load: async () => {
+          const res = await fetch(i.fileUrl as string);
+          if (!res.ok) throw new Error("that file is no longer available, run it again");
+          return await res.blob();
+        },
+      }));
+    const past: LibraryItem[] = history
+      .filter((h) => h.url.startsWith("http"))
+      .slice(0, 40)
+      .map((h) => ({
+        id: `h-${h.id}`,
+        name: h.name,
+        group: "history",
+        detail: health?.ok ? "fetch" : "engine offline",
+        load: () => fetchHistoryAudio(h),
+      }));
+    return [...session, ...past];
+  }, [queue, history, health?.ok, fetchHistoryAudio]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    void storageUsage().then(setStudioUsage);
+  }, [settingsOpen]);
 
   const waitingCount = queue.filter((i) => i.status === "waiting").length;
   const engineOk = !!health?.ok;
@@ -1334,7 +1457,7 @@ function App() {
 
 
   const topRightMenu = (
-    <div className="fixed top-3 right-4 z-40 slugfetch-menu">
+    <div className="fixed top-3 right-3 sm:right-5 z-40 slugfetch-menu">
       <button
         onClick={() => setShowMenu(!showMenu)}
         className="flex items-center gap-2 h-9 px-3 rounded-full border border-zinc-200 dark:border-zinc-800 bg-white/80 dark:bg-zinc-950/80 backdrop-blur hover:bg-zinc-50 dark:hover:bg-zinc-900 hover:border-emerald-400 dark:hover:border-emerald-500 active:scale-95 transition-all shadow-sm cursor-pointer"
@@ -1348,7 +1471,7 @@ function App() {
 
       <div
         className={cn(
-          "absolute right-0 mt-2 w-80 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md shadow-xl transition-all duration-200 ease-out origin-top-right overflow-hidden",
+          "absolute right-0 mt-2 w-[min(20rem,calc(100vw-1.5rem))] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md shadow-xl transition-all duration-200 ease-out origin-top-right overflow-hidden",
           showMenu ? "opacity-100 scale-100 pointer-events-auto" : "opacity-0 scale-95 pointer-events-none"
         )}
       >
@@ -1438,11 +1561,11 @@ function App() {
 
   if (path === "/about/terms") {
     return (
-      <div className="min-h-screen text-zinc-900 dark:text-zinc-100 font-sans antialiased relative">
+      <div className="min-h-screen text-zinc-900 dark:text-zinc-100 font-sans antialiased relative overflow-x-hidden">
         <Background colors={bg} />
         {topRightMenu}
         <BgCustomizer bg={bg} setBg={setBg} defaultBg={defaultBg} open={showBgPanel} setOpen={setShowBgPanel} />
-      <main className={cn("ml-14 min-h-screen relative transition-all duration-200", showBgPanel && "mr-72")}>
+      <main className={cn("lg:ml-14 min-h-screen relative transition-all duration-200", showBgPanel && "lg:mr-72")}>
           <div className="max-w-2xl mx-auto py-14 px-6">
              <button onClick={() => { setPage("save"); }} className="mb-8 inline-flex items-center gap-1.5 text-sm text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors">
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
@@ -1476,13 +1599,13 @@ function App() {
   }
 
   return (
-    <div className="min-h-screen text-zinc-900 dark:text-zinc-100 font-sans antialiased relative">
+    <div className="min-h-screen text-zinc-900 dark:text-zinc-100 font-sans antialiased relative overflow-x-hidden">
       <Background colors={bg} />
       <SideNav page={settingsOpen ? "settings" : page} onNavigate={(p) => setPage(p as Page)} />
       <MobileNav page={settingsOpen ? "settings" : page} onNavigate={(p) => setPage(p as Page)} />
       {topRightMenu}
       <BgCustomizer bg={bg} setBg={setBg} defaultBg={defaultBg} open={showBgPanel} setOpen={setShowBgPanel} />
-      <Toasts items={toasts} />
+      <Toasts items={toasts} onDismiss={dismissToast} />
       <SlugsAiLauncher open={aiOpen} onOpen={() => setAiOpen(true)} />
       <SlugsAiWidget
         open={aiOpen}
@@ -1499,19 +1622,20 @@ function App() {
       />
       <Modal open={settingsOpen} onClose={closeSettings} title="settings" wide>
         <div className="flex flex-col sm:flex-row h-full max-h-[calc(92vh-4rem)] sm:max-h-[calc(86vh-4rem)]">
-          <nav className="shrink-0 sm:w-48 flex sm:flex-col gap-1 overflow-x-auto sm:overflow-visible px-4 sm:px-3 py-3 border-b sm:border-b-0 sm:border-r border-zinc-200 dark:border-zinc-800">
+          <nav className="shrink-0 sm:w-52 flex sm:flex-col gap-1 overflow-x-auto sm:overflow-y-auto px-4 sm:px-3 py-3 border-b sm:border-b-0 sm:border-r border-zinc-200 dark:border-white/[0.08] bg-zinc-50/70 dark:bg-[#0e1110]">
             {SETTINGS_SECTIONS.map((sec) => (
               <button
                 key={sec.id}
                 onClick={() => {
                   setSettingsSection(sec.id);
+                  spyLockRef.current = Date.now() + 900;
                   document.getElementById(`settings-${sec.id}`)?.scrollIntoView({ behavior: settings.reduceMotion ? "auto" : "smooth", block: "start" });
                 }}
                 className={cn(
                   "shrink-0 text-left px-3 py-2 rounded-xl text-sm whitespace-nowrap transition-colors",
                   settingsSection === sec.id
-                    ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900"
-                    : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium"
+                    : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-white/[0.05]"
                 )}
               >
                 {sec.label}
@@ -1521,22 +1645,26 @@ function App() {
           <div
             ref={settingsScrollRef}
             onScroll={(e) => {
+              if (Date.now() < spyLockRef.current) return;
               const top = e.currentTarget.getBoundingClientRect().top;
               let current: SettingsSection = SETTINGS_SECTIONS[0].id;
+              const box = e.currentTarget;
+              const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
               for (const sec of SETTINGS_SECTIONS) {
                 const el = document.getElementById(`settings-${sec.id}`);
-                if (el && el.getBoundingClientRect().top - top < 120) current = sec.id;
+                if (el && el.getBoundingClientRect().top - top < 140) current = sec.id;
               }
+              if (atBottom) current = SETTINGS_SECTIONS[SETTINGS_SECTIONS.length - 1].id;
               if (current !== settingsSection) setSettingsSection(current);
             }}
             className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-8 py-6"
           >
             <div className="space-y-10 pb-10">
-              <section id="settings-appearance" className="scroll-mt-4">
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">appearance</h2>
-                <div className="space-y-4">
-                  <div>
-                    <p className="text-sm mb-2">theme</p>
+              <section id="settings-general" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">general</h2>
+                <div className="rounded-2xl border border-zinc-200 dark:border-white/[0.08] bg-zinc-50/60 dark:bg-[#161a18] p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <p className="text-sm">theme</p>
                     <Segment
                       options={[
                         { id: "auto", label: "auto" },
@@ -1547,39 +1675,39 @@ function App() {
                       onChange={(v) => update("theme", v)}
                     />
                   </div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm">clipboard auto-detect</p>
-                      <p className="text-xs text-zinc-500">prefill link field when a media url is copied</p>
+                      <p className="text-xs text-zinc-500">prefill the link field when a media url is copied</p>
                     </div>
-                    <Toggle checked={settings.clipboardSniff} onChange={(v) => update("clipboardSniff", v)} />
+                    <Toggle checked={settings.clipboardSniff} onChange={(v) => update("clipboardSniff", v)} label="clipboard auto-detect" />
                   </div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm">automatic language</p>
-                      <p className="text-xs text-zinc-500">use browser language when available</p>
+                      <p className="text-xs text-zinc-500">use your browser language when available</p>
                     </div>
-                    <Toggle checked={settings.languageAuto} onChange={(v) => update("languageAuto", v)} />
+                    <Toggle checked={settings.languageAuto} onChange={(v) => update("languageAuto", v)} label="automatic language" />
                   </div>
                 </div>
               </section>
 
-              <section className="scroll-mt-4">
+              <section id="settings-accessibility" className="scroll-mt-4">
                 <h2 className="text-sm font-medium text-zinc-500 mb-3">accessibility</h2>
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
+                <div className="rounded-2xl border border-zinc-200 dark:border-white/[0.08] bg-zinc-50/60 dark:bg-[#161a18] p-4 space-y-4">
+                  <div className="flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm">reduce motion</p>
-                      <p className="text-xs text-zinc-500">disable animations when possible</p>
+                      <p className="text-xs text-zinc-500">turn off animations where possible</p>
                     </div>
-                    <Toggle checked={settings.reduceMotion} onChange={(v) => update("reduceMotion", v)} />
+                    <Toggle checked={settings.reduceMotion} onChange={(v) => update("reduceMotion", v)} label="reduce motion" />
                   </div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-4">
                     <div>
-                      <p className="text-sm">don't open the queue automatically</p>
-                      <p className="text-xs text-zinc-500">keep queue closed when new items arrive</p>
+                      <p className="text-sm">reduce transparency</p>
+                      <p className="text-xs text-zinc-500">solid panels instead of see-through glass</p>
                     </div>
-                    <Toggle checked={settings.dontOpenQueue} onChange={(v) => update("dontOpenQueue", v)} />
+                    <Toggle checked={settings.reduceTransparency} onChange={(v) => update("reduceTransparency", v)} label="reduce transparency" />
                   </div>
                 </div>
               </section>
@@ -1589,17 +1717,23 @@ function App() {
                 <div className="space-y-4">
                   <div>
                     <p className="text-sm mb-2">preferred quality</p>
-                    <div className="flex flex-wrap gap-1">
-                      {(["8k", "4k", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p"] as Quality[]).map((q) => (
+                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-white/[0.05]">
+                      {QUALITY_PICKS.map((q) => (
                         <button
-                          key={q}
-                          onClick={() => update("videoQuality", q)}
-                          className={cn("px-2.5 py-1 rounded-md text-xs font-medium", settings.videoQuality === q ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "bg-zinc-100 dark:bg-zinc-800")}
+                          key={q.id}
+                          onClick={() => update("videoQuality", q.id)}
+                          className={cn(
+                            "h-8 rounded-lg text-xs font-medium whitespace-nowrap transition-all",
+                            settings.videoQuality === q.id ? "bg-white dark:bg-[#232926] shadow-sm text-zinc-900 dark:text-white" : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                          )}
                         >
-                          {q}
+                          {q.label}
                         </button>
                       ))}
                     </div>
+                    {!QUALITY_PICKS.some((q) => q.id === settings.videoQuality) && (
+                      <p className="text-[11px] text-zinc-500 mt-1.5">currently {settings.videoQuality}, pick one above to change it</p>
+                    )}
                   </div>
                   <div>
                     <p className="text-sm mb-2">container</p>
@@ -1652,9 +1786,16 @@ function App() {
                 </div>
               </section>
 
-              <section id="settings-saving" className="scroll-mt-4">
-                <h2 className="text-sm font-medium text-zinc-500 mb-3">saving</h2>
-                <div className="space-y-4">
+              <section id="settings-downloads" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">downloads</h2>
+                <div className="rounded-2xl border border-zinc-200 dark:border-white/[0.08] bg-zinc-50/60 dark:bg-[#161a18] p-4 space-y-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm">don't open the queue automatically</p>
+                      <p className="text-xs text-zinc-500">stay where you are when new items arrive</p>
+                    </div>
+                    <Toggle checked={settings.dontOpenQueue} onChange={(v) => update("dontOpenQueue", v)} label="don't open the queue automatically" />
+                  </div>
                   <div>
                     <p className="text-sm mb-2">when a file finishes</p>
                     <Segment
@@ -1731,6 +1872,49 @@ function App() {
                         ? "everything converts on this device, nothing is uploaded."
                         : "only the engine converts. if it's offline, converting waits."}
                   </p>
+                </div>
+              </section>
+
+              <section id="settings-studio" className="scroll-mt-4">
+                <h2 className="text-sm font-medium text-zinc-500 mb-3">studio</h2>
+                <div className="rounded-2xl border border-zinc-200 dark:border-white/[0.08] bg-zinc-50/60 dark:bg-[#161a18] p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm">export sample rate</p>
+                      <p className="text-xs text-zinc-500">used for wav, aiff, ogg and mp3 exports</p>
+                    </div>
+                    <Segment
+                      options={[
+                        { id: "44100", label: "44.1 kHz" },
+                        { id: "48000", label: "48 kHz" },
+                      ]}
+                      value={String(settings.studioSampleRate) as "44100" | "48000"}
+                      onChange={(v) => update("studioSampleRate", Number(v))}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm">keep my last track</p>
+                      <p className="text-xs text-zinc-500">reload your track, in and out points and tool when you come back</p>
+                    </div>
+                    <Toggle checked={settings.studioRestore} onChange={(v) => update("studioRestore", v)} label="keep my last track" />
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm">studio cache</p>
+                      <p className="text-xs text-zinc-500">{studioUsage == null ? "space used on this device" : `${formatBytes(studioUsage)} used on this device`}</p>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        await clearScratch();
+                        setStudioUsage(await storageUsage());
+                        toast("studio cache cleared");
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-white/[0.06] hover:bg-zinc-200 dark:hover:bg-white/10 text-sm transition-colors"
+                    >
+                      clear
+                    </button>
+                  </div>
                 </div>
               </section>
 
@@ -1840,7 +2024,7 @@ function App() {
         onCancel={() => setConfirmWipe(null)}
         onConfirm={runWipe}
       />
-      <main className={cn("ml-14 min-h-screen relative transition-all duration-200", showBgPanel && "mr-72")}>
+      <main className={cn("lg:ml-14 min-h-screen relative transition-all duration-200", showBgPanel && "lg:mr-72")}>
         {page === "save" && (
           <div className="flex flex-col items-center justify-center min-h-screen px-4 py-16 sm:py-20 sm:px-6">
             <div className="w-full max-w-xl">
@@ -2245,7 +2429,11 @@ function App() {
 
         {page === "studio" && (
           <Studio
-            ready={readyFiles}
+            library={library}
+            incoming={studioIncoming}
+            sampleRate={settings.studioSampleRate}
+            restore={settings.studioRestore}
+            onIncomingUsed={clearIncoming}
             toast={toast}
             onUseClip={(a, b) => {
               setTrimStart(a);
@@ -2302,15 +2490,66 @@ function App() {
             ) : (
               <div className="space-y-2">
                 {history.map((h) => (
-                  <div key={h.id} className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/60 flex items-center justify-between gap-3">
+                  <div key={h.id} className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 mb-0.5">
                         <span className="px-1.5 py-0.5 rounded text-[10px] bg-zinc-100 dark:bg-zinc-800 capitalize">{h.platform}</span>
-                        <span className="text-sm truncate">{h.name}</span>
+                        {renamingHistory === h.id ? (
+                          <form
+                            className="flex items-center gap-1.5 min-w-0"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const v = historyDraft.replace(/[\\/:*?"<>|]/g, " ").replace(/\s+/g, " ").trim().slice(0, 150);
+                              if (v) setHistory((list) => list.map((x) => (x.id === h.id ? { ...x, name: v } : x)));
+                              setRenamingHistory(null);
+                            }}
+                          >
+                            <input
+                              autoFocus
+                              value={historyDraft}
+                              onChange={(e) => setHistoryDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") {
+                                  e.stopPropagation();
+                                  setRenamingHistory(null);
+                                }
+                              }}
+                              aria-label="rename"
+                              className="min-w-0 w-48 sm:w-64 h-7 px-2 rounded-lg text-sm bg-white dark:bg-[#0c0f0e] border border-emerald-500 outline-none"
+                            />
+                            <button type="submit" className="h-7 px-2.5 rounded-lg bg-emerald-500 text-white text-xs font-medium">save</button>
+                          </form>
+                        ) : (
+                          <span className="text-sm truncate">{h.name}</span>
+                        )}
                       </div>
                       <p className="text-[10px] text-zinc-400 truncate">{new Date(h.at).toLocaleString()}{h.size ? ` · ${formatBytes(h.size)}` : ""}</p>
                     </div>
-                    <div className="flex gap-1 shrink-0">
+                    <div className="flex flex-wrap justify-end gap-1 shrink-0">
+                      <button
+                        onClick={() => {
+                          setRenamingHistory(h.id);
+                          setHistoryDraft(h.name);
+                        }}
+                        className="px-2.5 py-1 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition-colors"
+                      >
+                        rename
+                      </button>
+                      {h.url.startsWith("http") && (
+                        <button
+                          onClick={async () => {
+                            toast("fetching the audio for the studio...");
+                            try {
+                              openInStudio(await fetchHistoryAudio(h), `${h.name}.m4a`);
+                            } catch (e) {
+                              toast(e instanceof Error ? e.message : "could not fetch that track");
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition-colors"
+                        >
+                          open in studio
+                        </button>
+                      )}
                       {h.url.startsWith("http") && (
                         <button
                           onClick={() => {
@@ -2785,7 +3024,20 @@ function App() {
           <div className="max-w-2xl mx-auto py-12 px-6">
             <h1 className="text-2xl font-semibold mb-8">updates</h1>
             <article className="mb-12">
-              <p className="text-sm text-zinc-500 mb-1">11.3 · stability release</p>
+              <p className="text-sm text-zinc-500 mb-1">v1.0 · the big one</p>
+              <h2 className="text-xl font-medium mb-4">working engine, music studio & real donations</h2>
+              <ul className="list-disc pl-5 space-y-1 text-sm text-zinc-600 dark:text-zinc-400">
+                <li>fixed the engine problem that stopped downloads from working</li>
+                <li>rewrote some of the uis</li>
+                <li>changed the settings page into a settings window</li>
+                <li>added the music studio</li>
+                <li>added a way to rename your saved music and playlists to whatever you want</li>
+                <li>added an actual donation system</li>
+                <li>made the ui better and cleaner on mobile and tablets</li>
+              </ul>
+            </article>
+            <article className="mb-12">
+              <p className="text-sm text-zinc-500 mb-1">0.1.1 · stability release</p>
               <h2 className="text-xl font-medium mb-4">queue fix, batch downloads, history & more</h2>
               <ul className="list-disc pl-5 space-y-1 text-sm text-zinc-600 dark:text-zinc-400">
                 <li>fixed infinite processing loop so downloads complete and save</li>

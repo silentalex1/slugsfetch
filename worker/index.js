@@ -1,4 +1,5 @@
 import { Container } from "@cloudflare/containers";
+import { serverless, CORS } from "./serverless.js";
 
 export class SlugfetchApi extends Container {
   defaultPort = 8080;
@@ -12,22 +13,8 @@ export class SlugfetchApi extends Container {
   };
 }
 
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Accept, X-Request-Id, X-Account-Token, Stripe-Signature",
-  "Access-Control-Expose-Headers": "X-Request-Id, X-Slugfetch-Engine",
-};
-
 const ENGINE_DOWN = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530]);
-const ENGINE_TIMEOUT_MS = 8000;
-
-function jsonError(status, error, extra = {}) {
-  return new Response(JSON.stringify({ ok: false, error, ...extra }), {
-    status,
-    headers: { ...CORS, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
-  });
-}
+const ENGINE_TIMEOUT_MS = 4000;
 
 function withCors(res, engine) {
   const out = new Response(res.body, res);
@@ -36,8 +23,13 @@ function withCors(res, engine) {
   return out;
 }
 
-function isStreaming(request) {
-  return request.method === "POST" && new URL(request.url).pathname === "/api/remux";
+function rebuild(request, body) {
+  return new Request(request.url, {
+    method: request.method,
+    headers: request.headers,
+    body: body === null ? undefined : body,
+    redirect: "manual",
+  });
 }
 
 async function viaRemoteEngine(request, env, origin, body) {
@@ -66,28 +58,27 @@ async function viaRemoteEngine(request, env, origin, body) {
 
 async function viaContainer(request, env, origin, body) {
   if (!env.SLUGFETCH_API) return null;
-  const container = env.SLUGFETCH_API.getByName("api");
-  await container.startAndWaitForPorts({
-    startOptions: {
-      envVars: {
-        SLUGFETCH_HOST: "0.0.0.0",
-        SLUGFETCH_PORT: "8080",
-        SLUGFETCH_PUBLIC_URL: origin,
-        SLUGFETCH_CURRENCY: env.SLUGFETCH_CURRENCY || "usd",
-        STRIPE_SECRET_KEY: env.STRIPE_SECRET_KEY || "",
-        STRIPE_WEBHOOK_SECRET: env.STRIPE_WEBHOOK_SECRET || "",
-        NODE_ENV: "production",
+  try {
+    const container = env.SLUGFETCH_API.getByName("api");
+    await container.startAndWaitForPorts({
+      startOptions: {
+        envVars: {
+          SLUGFETCH_HOST: "0.0.0.0",
+          SLUGFETCH_PORT: "8080",
+          SLUGFETCH_PUBLIC_URL: origin,
+          SLUGFETCH_CURRENCY: env.SLUGFETCH_CURRENCY || "usd",
+          STRIPE_SECRET_KEY: env.STRIPE_SECRET_KEY || "",
+          STRIPE_WEBHOOK_SECRET: env.STRIPE_WEBHOOK_SECRET || "",
+          NODE_ENV: "production",
+        },
       },
-    },
-  });
-  const forwarded = new Request(request.url, {
-    method: request.method,
-    headers: request.headers,
-    body: body === null ? undefined : body,
-    redirect: "manual",
-  });
-  const res = await container.fetch(forwarded);
-  return withCors(res, "container");
+    });
+    const res = await container.fetch(rebuild(request, body));
+    if (ENGINE_DOWN.has(res.status)) return null;
+    return withCors(res, "container");
+  } catch {
+    return null;
+  }
 }
 
 export default {
@@ -102,25 +93,22 @@ export default {
       return new Response(null, { status: 204, headers: CORS });
     }
 
-    const origin = env.SLUGFETCH_PUBLIC_URL || url.origin;
+    const origin = String(env.SLUGFETCH_PUBLIC_URL || url.origin).replace(/\/$/, "");
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
 
-    if (isStreaming(request)) {
+    if (url.pathname.startsWith("/api/sx/") || url.pathname.startsWith("/api/jobs/sx_")) {
+      return serverless(request, env);
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/remux") {
       if (String(env.SLUGFETCH_ENGINE_URL || "").trim()) {
         const streamed = await viaRemoteEngine(request, env, origin, request.body);
         if (streamed) return streamed;
-        return jsonError(503, "the download engine is offline right now", { reason: "engine_offline" });
-      }
-      try {
+      } else {
         const direct = await viaContainer(request, env, origin, request.body);
         if (direct) return direct;
-      } catch (e) {
-        const detail = e instanceof Error ? e.message : String(e);
-        return jsonError(503, "the download engine is starting up or unavailable, try again shortly", {
-          reason: "engine_offline",
-          detail: detail.slice(0, 300),
-        });
       }
+      return serverless(request, env);
     }
 
     const body = hasBody ? await request.arrayBuffer() : null;
@@ -128,17 +116,9 @@ export default {
     const remote = await viaRemoteEngine(request, env, origin, body);
     if (remote) return remote;
 
-    try {
-      const res = await viaContainer(request, env, origin, body);
-      if (res) return res;
-    } catch (e) {
-      const detail = e instanceof Error ? e.message : String(e);
-      return jsonError(503, "the download engine is starting up or unavailable, try again shortly", {
-        reason: "engine_offline",
-        detail: detail.slice(0, 300),
-      });
-    }
+    const contained = await viaContainer(request, env, origin, body);
+    if (contained) return contained;
 
-    return jsonError(503, "the download engine is offline right now", { reason: "engine_offline" });
+    return serverless(rebuild(request, body), env);
   },
 };
